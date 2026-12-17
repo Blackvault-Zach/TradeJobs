@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- TradeJobs: Seller and Buyer jobs that sell storage goods to traders and buy trader stock into storages. Compiled against the Meitou.References package, never copied. -->
+
+  <PropertyGroup>
+    <AssemblyName>TradeJobs</AssemblyName>
+    <RootNamespace>TradeJobs</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Meitou.References" Version="$(MeitouVersion)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="meitou.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="TradeJobs.mod" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>
