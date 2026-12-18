@@ -34,6 +34,7 @@ What changed in each version of TradeJobs, newest first.
 
 ### Fixed
 - Characters walking back and forth forever between traders that couldn't pay
+- "Only storages in the same town or outpost" found no storages in your own outposts, so overflow did nothing there
 
 ## 0.0.1 (2026-12-17)
 

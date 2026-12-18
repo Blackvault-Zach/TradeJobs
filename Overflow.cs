@@ -1,4 +1,4 @@
-using System.Numerics;
+﻿using System.Numerics;
 using Meitou.Simulation;
 
 namespace TradeJobs;
@@ -29,8 +29,15 @@ static class Overflow
     }
 
     /// <summary>
+    /// The place a storage stands in for the same-town rule: the player outpost it belongs to, else the town or Fiefdom outpost its position is in;
+    /// empty for none.
+    /// </summary>
+    static string PlaceOf(World world, Meitou.Simulation.Construction.BuildSite site) =>
+        site.Town > 0 ? "outpost:" + site.Town : TownIdAt(world, site.Position);
+
+    /// <summary>
     /// The finished storages of <paramref name="faction"/>, nearest to <paramref name="from"/> first, other than it: of the same building type when
-    /// <paramref name="sameType"/>, within <paramref name="range"/> world units (0: any distance), and in its town or player outpost when
+    /// <paramref name="sameType"/>, within <paramref name="range"/> world units (0: any distance), and in its town or player outpost (the player's own, or a Fiefdom one) when
     /// <paramref name="sameTown"/> (a storage outside any town has no neighbours then).
     /// </summary>
     public static List<string> Near(World world, int faction, string from, bool sameType, double range, bool sameTown)
@@ -38,7 +45,7 @@ static class Overflow
         var result = new List<(float Distance, string Id)>();
         if (world.Buildings.Find(from) is not { } origin) return [];
 
-        string town = sameTown ? TownIdAt(world, origin.Position) : "";
+        string town = sameTown ? PlaceOf(world, origin) : "";
         if (sameTown && town.Length == 0) return [];
 
         foreach (var site in world.Buildings.All)
@@ -49,7 +56,7 @@ static class Overflow
 
             float distance = Vector2.Distance(new(site.Position.X, site.Position.Z), new(origin.Position.X, origin.Position.Z));
             if (range > 0 && distance > range) continue;
-            if (sameTown && TownIdAt(world, site.Position) != town) continue;
+            if (sameTown && PlaceOf(world, site) != town) continue;
 
             result.Add((distance, site.Id));
         }
