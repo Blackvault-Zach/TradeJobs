@@ -12,6 +12,11 @@ static class TradeLog
     public readonly record struct Entry(long At, string Who, string Tag, string Reason, string Full);
 
     const int Cap = 20; // per character
+
+    /// <summary>
+    /// Where each new line is also written (the game's log), so a run can be read afterwards; set by the mod when it starts.
+    /// </summary>
+    public static Action<string>? Sink { get; set; }
     static readonly object s_lock = new();
     static readonly List<Entry> s_list = [];
     static readonly Dictionary<string, string> s_last = [];
@@ -52,6 +57,7 @@ static class TradeLog
             s_list.Insert(0, new(Environment.TickCount64, who, tag, reason, $"{job} {who} - {tag.ToLowerInvariant()}: {reason}"));
             Trim(who);
             s_version++;
+            Sink?.Invoke($"trade log: {job} {who} - {tag.ToLowerInvariant()}: {reason}");
         }
     }
 
@@ -65,6 +71,7 @@ static class TradeLog
             s_list.Insert(0, new(Environment.TickCount64, who, tag, reason, $"{job} {who} - {tag.ToLowerInvariant()}: {reason}"));
             Trim(who);
             s_version++;
+            Sink?.Invoke($"trade log: {job} {who} - {tag.ToLowerInvariant()}: {reason}");
         }
     }
 

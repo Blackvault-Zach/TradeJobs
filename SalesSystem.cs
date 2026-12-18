@@ -3,6 +3,7 @@ using Meitou.Data.Gameplay.Ai;
 using Meitou.Simulation;
 using Meitou.Simulation.Ai;
 using Meitou.Simulation.Dialogue;
+using Meitou.Simulation.Factions;
 using Meitou.Simulation.Items;
 using Meitou.Simulation.Movement;
 using Meitou.Simulation.Player;
@@ -117,6 +118,16 @@ public sealed class Errand(int job, string site)
     /// How many traders the errand has been given so far.
     /// </summary>
     public int Visited { get; set; }
+
+    /// <summary>
+    /// The traders this errand has already left (they stopped paying, closed, or moved away): not picked again on the same trip.
+    /// </summary>
+    public HashSet<CharacterId> Left { get; } = [];
+
+    /// <summary>
+    /// The units sold so far on this errand.
+    /// </summary>
+    public int Sold { get; set; }
 
     /// <summary>
     /// The game hour the work at the stop ends; NaN while walking.
@@ -268,9 +279,82 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
     static readonly Dictionary<(CharacterId, CharacterId), double> s_barred = [];
 
     /// <summary>
+    /// Traders who could not pay a seller for what was left of its load because his money was less than its cheapest item: (seller, trader) to his
+    /// money and the number of fills his shop had then. Not tried again until his money has grown or his shop has restocked (or the seller carries
+    /// something cheaper), however long that takes: nothing is checked on a timer.
+    /// </summary>
+    static readonly Dictionary<(CharacterId, CharacterId), (long Money, int Fills, bool Cash)> s_brokeAt = [];
+
+    /// <summary>
+    /// Trips in a row that came home still carrying goods and sold nothing, per seller (any sale clears it).
+    /// </summary>
+    readonly Dictionary<CharacterId, int> _fruitless = [];
+
+    /// <summary>
+    /// The price the trader pays for the cheapest unit the seller still carries from its storage (0: none).
+    /// </summary>
+    static long CheapestCarried(World world, int trader, int me)
+    {
+        var table = world.Characters;
+        if (table.Cold(me) is not { Inventory: { } carried } seller || table.Cold(trader) is not { } theirs) return 0;
+        if (TradeSystem.ShopOf(world, theirs) is not { } shop || world.Systems.OfType<TradeSystem>().FirstOrDefault() is not { } trade) return 0;
+
+        var market = trade.Market(world);
+        long cheapest = long.MaxValue;
+        foreach (var item in carried.All())
+        {
+            if (item.TagOf(TradeJobsMod.Id) != Taken || item.Contents is not null) continue;
+
+            int unit = market.UnitPrice(item, true, shop.Terms, seller.Faction);
+            if (unit > 0 && unit < cheapest) cheapest = unit;
+        }
+
+        return cheapest == long.MaxValue ? 0 : cheapest;
+    }
+
+    /// <summary>
+    /// Notes that an open trader did not take what was left of a load, so the seller does not go back to him until something about him changes.
+    /// Short of money for even the cheapest item: until his money grows or his shop restocks. Any other reason: until his shop restocks. A closed
+    /// trader needs no note: a closed shop is not picked anyway, and is picked again once it opens.
+    /// </summary>
+    static void MarkUnpaid(World world, int slot, CharacterId who, CharacterId trader)
+    {
+        if (!world.Characters.TryResolveNext(trader, out int t) || !IsOpen(world, t)) return;
+        if (world.Characters.Cold(t) is not { } cold || world.Squads.Find(cold.SquadId) is not { } squad || TradeSystem.ShopOf(world, cold) is not { } shop) return;
+
+        long cheapest = CheapestCarried(world, t, slot);
+        s_brokeAt[(who, trader)] = (squad.Money, shop.Fills, cheapest > 0 && squad.Money < cheapest);
+    }
+
+    /// <summary>
+    /// Whether the trader is still as he was when he failed to take this seller's goods: for one short of money, his money has not grown, his shop
+    /// has not restocked and what the seller needs from him is more than he had; for any other, his shop has not restocked. The note is dropped
+    /// once any of that changes.
+    /// </summary>
+    static bool StillBroke(World world, int slot, int me, Squad squad, Shop shop, long need)
+    {
+        var key = (world.Characters.IdOf(me), world.Characters.IdOf(slot));
+        if (!s_brokeAt.TryGetValue(key, out var at)) return false;
+
+        if (shop.Fills != at.Fills || (at.Cash && (squad.Money > at.Money || need <= at.Money)))
+        {
+            s_brokeAt.Remove(key);
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// Game hours (5 minutes) between looks at a storage that had nothing to sell.
     /// </summary>
     public const double EmptyCheck = 5.0 / 60;
+
+    /// <summary>
+    /// Game hours between looks at a job that waits for a trader's money: a restock of a shop that could pay wakes it sooner (<see cref="Restocks"/>), so
+    /// this is only the slow look that keeps a missed restock from stopping it for good.
+    /// </summary>
+    public const double SlowLook = 1;
 
     /// <summary>
     /// Game hours (5 minutes) between looks at whether an errand's trader is still open and able to pay.
@@ -376,7 +460,7 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
     void RefreshInspected(World world)
     {
         var seen = world.Player.Inspected is { IsNone: false } inspected && world.Characters.TryResolveNext(inspected, out int s)
-            && world.Characters.Cold(s) is { IsPlayer: false } shop && TradeSystem.ShopOf(world, shop) is not null ? inspected : (CharacterId?)null;
+            && world.Characters.Cold(s) is { } shop && (!shop.IsPlayer || Merchants.IsMerchant(world, s)) && TradeSystem.ShopOf(world, shop) is not null ? inspected : (CharacterId?)null;
         if (seen == InspectedTrader) return;
 
         InspectedTrader = seen;
@@ -415,11 +499,12 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
     void Assign(World world, AssignSellerCommand assign)
     {
         if (world.Buildings.Find(assign.Site) is not { Complete: true } site) return;
-        if (site.Owner != world.Player.Faction || !TradeJobsMod.Storages.Contains(site.Record)) return;
+        if (!TradeJobsMod.Storages.Contains(site.Record)) return;
 
         foreach (var id in assign.Who)
         {
             if (!world.Characters.TryResolveNext(id, out int slot) || world.Characters.Cold(slot) is not { IsPlayer: true, DiedTick: < 0 } cold) continue;
+            if (site.Owner != cold.Faction) continue;
             if (Meitou.Simulation.Production.PermaJobs.GiveOffered(cold, SellJob.Type, site.Id)) log($"seller {slot} now sells from {site.Id}");
         }
     }
@@ -432,7 +517,7 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
     /// <summary>
     /// A shopkeeper a seller could be given, for the interface.
     /// </summary>
-    public readonly record struct TraderInfo(CharacterId Id, ulong Lasting, string Name, Vector3 Position, long Money, string TownId, string TownName);
+    public readonly record struct TraderInfo(CharacterId Id, ulong Lasting, string Name, Vector3 Position, long Money, string TownId, string TownName, byte Kind = 0);
 
     /// <summary>
     /// The world's dialogue and population systems, looked up once per world (a LINQ search of the systems for every shopkeeper in a scan is costly).
@@ -496,12 +581,15 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
         var dialogue = DialogueOf(world);
         for (int slot = 0; slot < table.HighWater && list.Count < 200; slot++)
         {
-            if (table.Cold(slot) is not { IsPlayer: false } cold || !table.Next[slot].Alive) continue;
-            if (TradeSystem.ShopOf(world, cold) is null || (dialogue is not null && !dialogue.Trades(world, slot))) continue;
+            if (table.Cold(slot) is not { } cold || !table.Next[slot].Alive) continue;
+            if (TradeSystem.ShopOf(world, cold) is null) continue;
+
+            byte kind = cold.IsPlayer ? Merchants.KindOf(world, slot) : Merchants.Npc;
+            if (cold.IsPlayer ? kind == Merchants.Npc : dialogue is not null && !dialogue.Trades(world, slot)) continue;
 
             long money = world.Squads.Find(cold.SquadId)?.Money ?? 0;
-            var town = TownOf(world, table.Next[slot].Position);
-            list.Add(new(table.IdOf(slot), cold.LastingId.Value, cold.Name, table.Next[slot].Position, money, town.Id, town.Name));
+            var town = Merchants.TownOf(world, slot);
+            list.Add(new(table.IdOf(slot), cold.LastingId.Value, cold.Name, table.Next[slot].Position, money, town.Id, town.Name, kind));
         }
 
         return list;
@@ -521,6 +609,29 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
         }
 
         return items;
+    }
+
+    /// <summary>
+    /// The lasting ids of the sellers whose storage is a Fiefdom town's stock (the interface warns about selling it all out of there).
+    /// </summary>
+    public ulong[] StockSellers { get; private set; } = [];
+
+    static ulong[] PublishedStockSellers(World world)
+    {
+        if (!FiefdomBridge.Installed) return [];
+
+        var stock = FiefdomBridge.StockSites(world);
+        if (stock.Count == 0) return [];
+
+        var table = world.Characters;
+        var list = new List<ulong>();
+        for (int slot = 0; slot < table.HighWater; slot++)
+        {
+            if (table.Cold(slot) is not { IsPlayer: true, Jobs: { Count: > 0 } jobs } cold || cold.LastingId.IsNone) continue;
+            if (jobs.Any(j => j.Type == SellJob.Type && j.Site is { } site && stock.Contains(site))) list.Add(cold.LastingId.Value);
+        }
+
+        return [.. list];
     }
 
     /// <summary>
@@ -615,6 +726,11 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
     readonly Dictionary<CharacterId, double> _pokeAt = [];
 
     /// <summary>
+    /// How many shop restocks this system has taken from <see cref="Restocks"/>.
+    /// </summary>
+    long _restocksSeen = Restocks.Count;
+
+    /// <summary>
     /// The game hour each seller was cut off from its errand (a fight, sleep, hunger, another order): cleared when it starts again; one cut off for
     /// longer than <see cref="InterruptLimit"/> is stopped.
     /// </summary>
@@ -637,21 +753,45 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
             Halt(world, cut, $"cut off from its errand for more than {InterruptLimit:0} h (fighting or another order); stopped", FaultRetry);
         }
 
+        // the money of the traders that restocked since the last look (all of them when more restocked than were kept)
+        var restocked = Restocks.Since(ref _restocksSeen, out bool lost);
+        List<long>? fresh = null;
+        if (restocked.Count > 0 || lost)
+        {
+            fresh = [];
+            foreach (var squad in world.Squads.All)
+            {
+                if (squad.Shop is { } shop && (lost || restocked.Contains(shop))) fresh.Add(squad.Money);
+            }
+        }
+
+        // a rest that is over is dropped (kept, it would count the seller as resting for good, and it would be asked about every few minutes)
+        foreach (var rested in _cool.Where(c => hours >= c.Value).Select(c => c.Key).ToList()) _cool.Remove(rested);
+
         var waiting = _why.Keys.Concat(_waiting.Keys).Concat(_cool.Keys).Concat(_fault.Keys).Distinct().ToList();
         foreach (var gone in _pokeAt.Keys.Except(waiting).ToList()) _pokeAt.Remove(gone);
         foreach (var who in waiting)
         {
             if (_errands.ContainsKey(who)) continue;
 
-            if (!_pokeAt.TryGetValue(who, out double at))
+            // a seller that waits for a trader's money is not asked again until a trader that restocked could pay it (or the slow look is due)
+            bool broke = !_cool.ContainsKey(who) && !_fault.ContainsKey(who) && _waiting.TryGetValue(who, out var wait) && wait.Block.Item is "trader gold" or "traders to sell to";
+            long need = Math.Max(MinMoney, s_estimate.GetValueOrDefault(who).Guess);
+            bool woken = broke && fresh is not null && fresh.Exists(money => money >= need);
+            if (woken) _waiting.Remove(who);
+
+            if (!woken)
             {
-                _pokeAt[who] = hours + EmptyCheck;
-                continue;
+                if (!_pokeAt.TryGetValue(who, out double at))
+                {
+                    _pokeAt[who] = hours + EmptyCheck;
+                    continue;
+                }
+
+                if (hours < at) continue;
             }
 
-            if (hours < at) continue;
-
-            _pokeAt[who] = hours + EmptyCheck;
+            _pokeAt[who] = broke && !woken ? Math.Max(hours + EmptyCheck, _waiting[who].Until) : hours + EmptyCheck;
             if (world.Characters.TryResolveNext(who, out int slot) && world.Characters.Cold(slot) is { } cold) DecisionSystem.Request(cold);
         }
     }
@@ -666,12 +806,14 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
         _say.Clear();
         if (world.Tick % StepEveryTicks != 0) return;
         RefreshInspected(world);
+        Holds.Sweep(world);
         if (world.Tick % 60 == 0)
         {
             Report = Describe(world);
             Items = PublishedItems(world);
             TradeStats.Sample(world.GameHours);
             Stats = PublishedStats(world);
+            StockSellers = PublishedStockSellers(world);
             Wake(world);
         }
 
@@ -680,6 +822,7 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
             bool resolved = world.Characters.TryResolveNext(who, out int slot);
             if (!resolved || !OnRow(world, slot))
             {
+                Holds.ReleaseAll(world, who);
                 _errands.Remove(who);
                 if (resolved) _cutAt.TryAdd(who, world.GameHours);
                 continue;
@@ -688,6 +831,7 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
             if (world.Characters.Cold(slot) is { } sold && (sold.Orders & CharacterOrders.Jobs) == 0)
             {
                 // the jobs switch is off: the chooser will not start the job, and an errand already under way ends here as well
+                Holds.ReleaseAll(world, who);
                 _errands.Remove(who);
                 TaskStart.Stand(world.Characters, slot);
                 DecisionSystem.Request(sold);
@@ -726,9 +870,10 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
             _waiting.Remove(who);
         }
 
+        site = SourceOf(world, slot, site);
         var missing = Missing(world, slot, site);
-        if (missing is not null && missing.Value.Item == "trader gold")
-            _waiting[who] = (world.GameHours + (ChosenClosed(world, who) ? EmptyCheck : ConfigOf(world, who).RecheckHours), missing.Value);
+        if (missing is not null && missing.Value.Item is "trader gold" or "traders to sell to")
+            _waiting[who] = (world.GameHours + SlowLook, missing.Value);
         else if (missing is not null && missing.Value.Item is not null)
             _waiting[who] = (world.GameHours + EmptyCheck, missing.Value);
 
@@ -767,13 +912,14 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
 
         if (JobAt(world, slot, k) is not { Site: { } site } || world.Characters.Cold(slot)?.Inventory is not { } carried) return;
 
+        site = SourceOf(world, slot, site);
         string text = Pick(world, slot, site);
         var errand = new Errand(k, site) { Text = text, Fetched = carried.All().Any(i => FromStorage(i, text)), Base = world.Characters.Next[slot].Position };
         if (errand.Fetched && !PickTrader(world, slot, errand) && !EnterDoor(world, slot, errand)) return;
 
         _errands[who] = errand;
         _cutAt.Remove(who);
-        if (!errand.Fetched && SalesSettings.Current.DrainStorage) _drain.Add(site);
+        if (!errand.Fetched && ConfigOf(world, who).Wait.Drain) _drain.Add(site);
         log($"seller {who.Slot} starts: {(errand.Fetched ? "to the trader" : "to the storage")}");
         Walk(world, slot, errand);
     }
@@ -786,6 +932,7 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
         var who = world.Characters.IdOf(slot);
         if (!_errands.TryGetValue(who, out var errand) || errand.Job != k) return;
 
+        Holds.ReleaseAll(world, who);
         _errands.Remove(who);
         TaskStart.Stand(world.Characters, slot);
     }
@@ -818,12 +965,15 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
             return;
         }
 
+        if (errand.Fetched && !errand.Home && !errand.Retreat) HoldTrader(world, slot, who, errand.Trader);
+
         // the trader closed, left or ran out of money on the way: switch to another one the seller's settings allow
         if (errand.Fetched && !errand.Home && world.GameHours >= errand.NextCheck && (errand.NextCheck = world.GameHours + TraderCheck) >= 0
             && world.Characters.TryResolveNext(errand.Trader, out int traderSlot) && !Pays(world, traderSlot, slot))
         {
             errand.WorkUntil = double.NaN;
             var closed = errand.Trader;
+            MarkUnpaid(world, slot, who, closed);
             if (PickTrader(world, slot, errand) && errand.Trader != closed)
             {
                 _say.Add((who, "Trader is closed. Trying another."));
@@ -900,11 +1050,11 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
                     if (errand.Home)
                     {
                         // no way home: back to the trader's city, which is safer than standing outside
-                        Retreat(world, slot, who, errand, world.Characters.TryResolveNext(errand.Trader, out int lastTrader) ? world.Characters.Next[lastTrader].Position : null, "no path to the storage; went back near the trader");
+                        Retreat(world, slot, who, errand, world.Characters.TryResolveNext(errand.Trader, out int lastTrader) ? world.Characters.Next[lastTrader].Position : null, "no path to the storage; went back near the trader", ChaseRest);
                         return;
                     }
 
-                    Retreat(world, slot, who, errand, errand.Base, "no path to the storage; went back to where the trip began");
+                    Retreat(world, slot, who, errand, errand.Base, "no path to the storage; went back to where the trip began", ChaseRest);
                     return;
                 }
 
@@ -934,7 +1084,7 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
 
                 if (errand.Fetched && !errand.Home && Flat(errand.Origin, point) > ChaseLimit)
                 {
-                    world.Post($"{world.Characters.NameOf(who)} stopped chasing a trader who keeps walking away");
+                    Notice.Post(world, $"{world.Characters.NameOf(who)} stopped chasing a trader who keeps walking away");
                     _say.Add((who, "He keeps walking off. Going home."));
                     log($"seller {who.Slot} stopped chasing its trader");
                     s_barred[(who, errand.Trader)] = world.GameHours + 2;
@@ -951,12 +1101,12 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
                         Fail(world, who, ConfigOf(world, who).Trip, errand.Fetched ? $"The trip to {world.Characters.NameOf(errand.Trader)}" : "The trip to the storage");
                         errand.Halted = _fault[who].Text;
                     }
-                    else world.Post($"{world.Characters.NameOf(who)} gave up a trip that took too long");
+                    else Notice.Post(world, $"{world.Characters.NameOf(who)} gave up a trip that took too long");
                     _say.Add((who, "Too far. Giving up this trip."));
                     log($"seller {who.Slot} gave up its trip (leg {errand.Leg})");
-                    if (!errand.Fetched && !errand.Home && failed) Retreat(world, slot, who, errand, errand.Base, null);
+                    if (!errand.Fetched && !errand.Home && failed) Retreat(world, slot, who, errand, errand.Base, null, ChaseRest);
                     else if (!errand.Fetched || errand.Home) Finish(world, slot, who, Cooldown);
-                    else GoHome(world, slot, who, errand, Math.Max(Cooldown, ConfigOf(world, who).RecheckHours));
+                    else GoHome(world, slot, who, errand, Math.Max(Cooldown, SlowLook));
                     return;
                 }
 
@@ -999,15 +1149,15 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
         }
 
         int sold = Sell(world, slot, errand.Trader, errand.Text);
+        errand.Sold += sold;
+        Holds.Release(world, errand.Trader, who);
         if (world.Characters.Cold(slot)?.Inventory is { } left && left.All().Any(i => FromStorage(i, errand.Text)))
         {
             // goods are left: this trader ran dry, so try the next one that can pay (the trip's time limit still counts)
             var previous = errand.Trader;
-            // he could not pay for what is left (he has some money, but not enough): not sold to again until he has had time to restock
-            double again = ConfigOf(world, who).RecheckHours;
-            s_barred[(who, previous)] = world.GameHours + again;
-            _skip[who] = world.GameHours + again;
-            TradeLog.Add(world.Characters.NameOf(who), "Seller", "WAITING", $"{world.Characters.NameOf(previous)} {(world.Characters.TryResolveNext(previous, out int previousSlot) && !IsOpen(world, previousSlot) ? "closed while selling" : "cannot afford the rest")}; not selling to him for {TradeStats.Both(again)}");
+            // he did not take what is left: not sold to again until his money or his stock has changed (see MarkUnpaid)
+            MarkUnpaid(world, slot, who, previous);
+            TradeLog.Add(world.Characters.NameOf(who), "Seller", "WAITING", $"{world.Characters.NameOf(previous)} {(world.Characters.TryResolveNext(previous, out int previousSlot) && !IsOpen(world, previousSlot) ? "closed while selling; he is tried again when open" : "did not take the rest")}; not selling to him again until his money or stock changes");
             int most = ConfigOf(world, who).MaxTraders;
             if ((most == 0 || errand.Visited < most) && PickTrader(world, slot, errand) && errand.Trader != previous)
             {
@@ -1021,10 +1171,13 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
             return;
         }
 
+        // everything was sold to this trader: his failed payments are forgotten
+        s_brokeAt.Remove((who, errand.Trader));
+
         if (Missing(world, slot, errand.Site) is { Item: not null })
         {
             string name = world.Characters.NameOf(who);
-            world.Post($"{name} is out of items to sell, returning home");
+            Notice.Post(world, $"{name} is out of items to sell, returning home");
             _say.Add((who, "Out of items. Heading home."));
             errand.Home = true;
             errand.Fetched = false;
@@ -1033,6 +1186,17 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
         }
 
         Finish(world, slot, who, sold > 0 ? 0 : Cooldown);
+    }
+
+    /// <summary>
+    /// Keeps the trader standing while the seller is near enough to deal with him (see <see cref="Holds"/>).
+    /// </summary>
+    static void HoldTrader(World world, int slot, CharacterId who, CharacterId trader)
+    {
+        var table = world.Characters;
+        if (trader.IsNone || !table.TryResolveNext(trader, out int t)) return;
+
+        if (Flat(table.Next[slot].Position, table.Next[t].Position) <= Holds.Range) Holds.Hold(world, trader, who);
     }
 
     /// <summary>
@@ -1072,7 +1236,7 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
         var table = world.Characters;
         if (table.Cold(t) is not { IsPlayer: false } cold || !table.Next[t].Alive || TradeSystem.ShopOf(world, cold) is null) return false;
         if (DialogueOf(world) is not { } dialogue || CanTrade(world, dialogue, t)) return false;
-        if (world.Squads.Find(cold.SquadId) is not { } squad || squad.Money < MinMoney) return false;
+        if (world.Squads.Find(cold.SquadId) is not { } squad || squad.Money < Need(world, t, me)) return false;
         if (s_barred.TryGetValue((table.IdOf(me), table.IdOf(t)), out double until) && world.GameHours < until) return false;
         if (Danger.Reason(world, t, me) is not null) return false;
 
@@ -1309,9 +1473,16 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
 
             long price = (long)unit * sold;
             squad.Money -= price;
-            world.Player.Money += price;
+            Merchants.AddMoney(world, cold, price);
             total += price;
             count += sold;
+            if (sold > 0 && theirs.IsPlayer)
+            {
+                // a merchant of a mod keeps what it buys: the units go into its stock when they fit
+                var stocked = item.WithQuantity(sold);
+                if (shop.Stock.HasRoomIn("main", stocked)) shop.Stock.AddTo("main", stocked);
+                TradeJobsApi.Notify(world, trader, table.IdOf(slot), item.ShownName(), sold, price, false);
+            }
         }
 
         var who = table.IdOf(slot);
@@ -1327,11 +1498,37 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
     /// </summary>
     void Finish(World world, int slot, CharacterId who, double cooldown)
     {
+        Holds.ReleaseAll(world, who);
+        _errands.TryGetValue(who, out var ended);
         _errands.Remove(who);
         _cutAt.Remove(who);
         _cool[who] = world.GameHours + cooldown;
+        if (ended is not null) CountTrip(world, slot, who, ended);
         TaskStart.Stand(world.Characters, slot);
         if (world.Characters.Cold(slot) is { } cold) DecisionSystem.Request(cold);
+    }
+
+    /// <summary>
+    /// A trip that ends with goods still carried and nothing sold on it counts; two in a row (whatever the reason) stop the seller until a trader's
+    /// shop restocks (at most a game day), so no combination of traders can make it walk the same round forever. Any sale clears the count.
+    /// </summary>
+    void CountTrip(World world, int slot, CharacterId who, Errand errand)
+    {
+        if (errand.Sold > 0)
+        {
+            _fruitless.Remove(who);
+            return;
+        }
+
+        if (world.Characters.Cold(slot)?.Inventory is not { } have || !have.All().Any(i => FromStorage(i, errand.Text))) return;
+
+        int count = _fruitless.GetValueOrDefault(who) + 1;
+        _fruitless[who] = count;
+        if (count < 2) return;
+
+        string text = "sold nothing on the last trips; waits for a trader's shop to restock";
+        _waiting[who] = (world.GameHours + 24, new Block(text, ConfigOf(world, who).Trader == 0 ? "traders to sell to" : "trader gold"));
+        log($"seller {who.Slot}: {text}");
     }
 
     /// <summary>
@@ -1352,7 +1549,7 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
     {
         string text = $"{trip} takes longer than the {limit:0.##}h trip time limit, so this will probably fail again. Raise the time limit, choose a closer trader or turn the limit off. Trying again in {FaultRetry:0} h.";
         _fault[who] = (ConfigOf(world, who).Serialize(), text, world.GameHours + FaultRetry);
-        world.Post($"{world.Characters.NameOf(who)} (seller): {text}");
+        Notice.Post(world, $"{world.Characters.NameOf(who)} (seller): {text}");
         log($"seller {who.Slot} stopped: {text}");
     }
 
@@ -1362,7 +1559,7 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
     void Halt(World world, CharacterId who, string text, double hours)
     {
         _fault[who] = (ConfigOf(world, who).Serialize(), text, world.GameHours + hours);
-        world.Post($"{world.Characters.NameOf(who)} (seller): {text}");
+        Notice.Post(world, $"{world.Characters.NameOf(who)} (seller): {text}");
         log($"seller {who.Slot} stopped: {text}");
     }
 
@@ -1370,7 +1567,7 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
     /// Stops the job (<see cref="Halt"/>) and walks the character to <paramref name="to"/> (the city side, not out in the open) before it rests there; one
     /// already there, or with nowhere to go, just rests.
     /// </summary>
-    void Retreat(World world, int slot, CharacterId who, Errand errand, Vector3? to, string? text)
+    void Retreat(World world, int slot, CharacterId who, Errand errand, Vector3? to, string? text, double rest = 0)
     {
         if (text is not null)
         {
@@ -1380,7 +1577,7 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
 
         if (to is not { } point || Flat(world.Characters.Next[slot].Position, point) <= BuildingReach)
         {
-            Finish(world, slot, who, 0);
+            Finish(world, slot, who, rest);
             return;
         }
 
@@ -1392,7 +1589,7 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
         errand.WorkUntil = double.NaN;
         errand.Leg = -1;
         errand.StuckSince = double.NaN;
-        errand.Rest = 0;
+        errand.Rest = rest;
         Walk(world, slot, errand);
     }
 
@@ -1456,9 +1653,9 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
             return new(text, machine?.Storage is null ? null : string.Join(", ", Entries(list).Select(e => SellEntry.Cached(e).Label)));
         }
 
-        var waits = SalesSettings.Current;
+        var waits = ConfigOf(world, who).Wait;
         if ((waits.MinItemsOn || waits.MinValueOn || waits.NearlyFullOn || waits.FullLoadOn)
-            && !(SalesSettings.Current.DrainStorage && _drain.Contains(site))
+            && !(waits.Drain && _drain.Contains(site))
             && !(world.Characters.Cold(slot)?.Inventory?.All().Any(i => Entries(list).Any(e => FromStorage(i, e))) ?? false))
         {
             if (waits.MinItemsOn)
@@ -1477,6 +1674,8 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
                 return new($"waiting until the storage has {waits.NearlyFullSlots} free slots or fewer ({free} now)", "a fuller storage");
         }
 
+        bool whole = waits.FullLoadOn || waits.MinValueOn || waits.MinItemsOn;
+        s_estimate[who] = (whole, whole ? LoadValue(world, slot, site, list) : CheapestValue(world, site, list));
         if (ChooseTrader(world, slot, out string why) is not null) return null;
         if (DoorTrader(world, slot, site) is not null) return null;
 
@@ -1526,9 +1725,14 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
     /// </summary>
     bool PickTrader(World world, int slot, Errand errand)
     {
-        if (ChooseTrader(world, slot, out _) is not { } trader) return false;
+        if (ChooseTrader(world, slot, out _) is not { } trader || errand.Left.Contains(trader)) return false;
 
-        if (trader != errand.Trader) errand.Visited++;
+        if (trader != errand.Trader)
+        {
+            if (!errand.Trader.IsNone) errand.Left.Add(errand.Trader);
+            errand.Visited++;
+        }
+
         errand.Trader = trader;
         return true;
     }
@@ -1614,11 +1818,12 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
                 }
 
                 // a closed shop is looked at again every few game minutes, so the seller goes back to it as soon as it opens
-                _skip[me] = world.GameHours + (IsOpen(world, t) ? config.RecheckHours : EmptyCheck);
+                _skip[me] = world.GameHours + EmptyCheck;
             }
         }
 
         string town = TownRule(world, config, from, chosen.IsNone || !world.Characters.TryResolveNext(chosen, out int c) ? null : world.Characters.Next[c].Position);
+        if (config.Town == SellerConfig.ChosenTown && !chosen.IsNone && world.Characters.TryResolveNext(chosen, out int chosenSlot)) town = Merchants.TownOf(world, chosenSlot).Id;
         Danger.Start(slot);
         if (config.Nearest && NearestTrader(world, slot, from, config, town) is { } near) return near;
 
@@ -1627,7 +1832,7 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
         string? unsafeWhy = !chosen.IsNone && world.Characters.TryResolveNext(chosen, out int unsafeSlot) ? Danger.Reason(world, unsafeSlot, slot) : null;
         bool gone = chosen.IsNone || !world.Characters.TryResolveNext(chosen, out _);
         bool dead = !gone && world.Characters.TryResolveNext(chosen, out int deadSlot) && !world.Characters.Next[deadSlot].Alive;
-        why = $"{(chosen.IsNone ? "its trader" : world.Characters.NameOf(chosen))} {(dead ? "is dead, choose another trader" : gone ? "is not loaded or no longer exists, so this waits until he is" : caravan ? "is a wandering caravan, not in any town: it never stands still to be sold to" : unsafeWhy is not null ? "is unsafe: " + unsafeWhy : shut ? "is closed" : "has no money left")}" + (config.Nearest ? " and no other trader can pay" : " (to try another trader meanwhile, switch on \"Chosen trader closed or broke: use the nearest trader\" in the $ configuration)") + (Danger.Summary(slot) is { } skippedNear ? $" ({skippedNear})" : "");
+        why = $"{(chosen.IsNone ? "its trader" : world.Characters.NameOf(chosen))} {(dead ? "is dead, choose another trader" : gone ? "is not loaded or no longer exists, so this waits until he is" : caravan ? "is a wandering caravan, not in any town: it never stands still to be sold to" : unsafeWhy is not null ? "is unsafe: " + unsafeWhy : shut ? "is closed" : "cannot pay for the goods")}" + (config.Nearest ? " and no other trader can pay" : " (to try another trader meanwhile, switch on \"Chosen trader closed or broke: use the nearest trader\" in the $ configuration)") + (Danger.Summary(slot) is { } skippedNear ? $" ({skippedNear})" : "");
         return null;
     }
 
@@ -1637,43 +1842,102 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
     static bool IsOpen(World world, int slot)
     {
         var table = world.Characters;
-        if (table.Cold(slot) is not { IsPlayer: false } cold || !table.Next[slot].Alive) return false;
+        if (table.Cold(slot) is not { } cold || !table.Next[slot].Alive) return false;
+        if (cold.IsPlayer && !Merchants.IsMerchant(world, slot)) return false;
         if (TradeSystem.ShopOf(world, cold) is null) return false;
         return DialogueOf(world) is not { } dialogue || CanTrade(world, dialogue, slot);
     }
 
-    /// <summary>
-    /// Whether the seller's chosen trader exists but is closed now.
-    /// </summary>
-    static bool ChosenClosed(World world, CharacterId who)
-    {
-        var chosen = world.LastingIds.Find(new LastingId(ConfigOf(world, who).Trader));
-        return !chosen.IsNone && world.Characters.TryResolveNext(chosen, out int t) && !IsOpen(world, t);
-    }
-
-    /// <summary>
-    /// Whether the character at <paramref name="slot"/> is a shopkeeper who talks trade and has money.
-    /// </summary>
     /// <summary>
     /// Whether the shopkeeper is not in any town: a wandering caravan, which never stands still to be sold to.
     /// </summary>
     public static bool Wanders(World world, int slot)
     {
         var (id, name) = TownOf(world, world.Characters.Next[slot].Position);
-        return id.Length == 0 && name.Length == 0;
+        return Merchants.Wanders(world, slot, id.Length == 0 && name.Length == 0);
     }
 
-    static bool Pays(World world, int slot, int me)
+    /// <summary>
+    /// Whether the seller may use the character as a trader: a game shopkeeper always, a merchant of a mod (a player faction's) when it is the
+    /// seller's own pick, or, for one the seller finds by itself (<paramref name="autoMod"/> is the seller's setting, else -1), when that setting
+    /// allows merchants and the merchant is not of the seller's own faction.
+    /// </summary>
+    internal static bool Fits(World world, int trader, int me, int autoMod = -1)
+    {
+        if (world.Characters.Cold(trader) is not { } cold) return false;
+        if (!cold.IsPlayer) return autoMod != 3;
+
+        return (autoMod < 0 || autoMod > 0) && Merchants.Usable(world, trader, me, autoMod >= 0);
+    }
+
+    static bool Pays(World world, int slot, int me, int autoMod = -1)
     {
         var table = world.Characters;
-        if (table.Cold(slot) is not { IsPlayer: false } cold || !table.Next[slot].Alive) return false;
-        if (TradeSystem.ShopOf(world, cold) is null) return false;
+        if (!table.Next[slot].Alive || !Fits(world, slot, me, autoMod) || table.Cold(slot) is not { } cold) return false;
+        if (TradeSystem.ShopOf(world, cold) is not { } shop) return false;
         if (DialogueOf(world) is { } dialogue && !CanTrade(world, dialogue, slot)) return false;
 
-        if (world.Squads.Find(cold.SquadId) is not { } squad || squad.Money < MinMoney) return false;
+        long need = Need(world, slot, me);
+        if (world.Squads.Find(cold.SquadId) is not { } squad || squad.Money < need || StillBroke(world, slot, me, squad, shop, need)) return false;
         if (Wanders(world, slot)) return false;
 
         return Danger.Allows(world, slot, me);
+    }
+
+    /// <summary>
+    /// Per seller, set by <see cref="Missing"/>: whether its wait settings (a full load, a load worth so much, a number of items) make it sell a whole
+    /// load, and what a trader needs for what it will fetch (the whole load's value, or its cheapest item's) while it carries nothing yet.
+    /// </summary>
+    static readonly Dictionary<CharacterId, (bool Whole, long Guess)> s_estimate = [];
+
+    /// <summary>
+    /// The gold a trader needs for the seller to go to him. With the seller's wait settings asking for a big load (full load, load value, item
+    /// count), the price of all the goods it carries from its storage; without them, the price of its cheapest unit, since selling one item is enough.
+    /// Before it has fetched the goods, the estimate from the storage. Never less than <see cref="MinMoney"/>.
+    /// </summary>
+    static long Need(World world, int trader, int me)
+    {
+        var table = world.Characters;
+        var (whole, guess) = s_estimate.GetValueOrDefault(table.IdOf(me));
+        if (table.Cold(me) is not { Inventory: { } carried } seller || table.Cold(trader) is not { } theirs) return Math.Max(MinMoney, guess);
+        if (TradeSystem.ShopOf(world, theirs) is not { } shop) return Math.Max(MinMoney, guess);
+        if (world.Systems.OfType<TradeSystem>().FirstOrDefault() is not { } trade) return Math.Max(MinMoney, guess);
+
+        var market = trade.Market(world);
+        long total = 0, cheapest = long.MaxValue;
+        foreach (var item in carried.All())
+        {
+            if (item.TagOf(TradeJobsMod.Id) != Taken || item.Contents is not null) continue;
+
+            int unit = market.UnitPrice(item, true, shop.Terms, seller.Faction);
+            if (unit <= 0) continue;
+
+            total += (long)unit * item.Quantity;
+            if (unit < cheapest) cheapest = unit;
+        }
+
+        long need = cheapest == long.MaxValue ? guess : whole ? total : cheapest;
+        return Math.Max(MinMoney, need);
+    }
+
+    /// <summary>
+    /// The value of the cheapest unit the seller would fetch from the storage for its list.
+    /// </summary>
+    static long CheapestValue(World world, string site, string list)
+    {
+        if (world.Machines.Find(site)?.Storage is not { } grid) return 0;
+        if (world.Systems.OfType<TradeSystem>().FirstOrDefault() is not { } trade) return 0;
+
+        var market = trade.Market(world);
+        double cheapest = double.MaxValue;
+        foreach (string text in Entries(list))
+        {
+            var entry = SellEntry.Cached(text);
+            foreach (var item in grid.Items.Where(i => Matches(i, text) && entry.Allows(i) && i.Quantity > entry.Keep))
+                cheapest = Math.Min(cheapest, Convert.ToDouble(market.UnitValue(item)));
+        }
+
+        return cheapest == double.MaxValue ? 0 : (long)cheapest;
     }
 
     /// <summary>
@@ -1688,7 +1952,7 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
         string? sample = null;
         for (int slot = 0; slot < table.HighWater; slot++)
         {
-            if (table.Cold(slot) is not { IsPlayer: false } cold || !table.Next[slot].Alive || TradeSystem.ShopOf(world, cold) is null) continue;
+            if (table.Cold(slot) is not { } cold || !table.Next[slot].Alive || !Fits(world, slot, me, config.Mod) || TradeSystem.ShopOf(world, cold) is null) continue;
 
             total++;
             if (dialogue is not null && !CanTrade(world, dialogue, slot))
@@ -1697,7 +1961,7 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
                 if (!LikelyShopkeeper(world, dialogue, slot)) total--;
                 else closed++;
             }
-            else if (world.Squads.Find(cold.SquadId) is not { } squad || squad.Money < MinMoney) broke++;
+            else if (world.Squads.Find(cold.SquadId) is not { } squad || squad.Money < Need(world, slot, me)) broke++;
             else if (Wanders(world, slot)) wander++;
             else if (Danger.Reason(world, slot, me) is { } reason)
             {
@@ -1706,14 +1970,14 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
             }
             else if (s_barred.TryGetValue((table.IdOf(me), table.IdOf(slot)), out double until) && world.GameHours < until) away++;
             else if (config.MaxDistance > 0 && Flat(table.Next[slot].Position, from) > config.MaxDistance) far++;
-            else if (town.Length > 0 && TownOf(world, table.Next[slot].Position).Id != town) other++;
+            else if (town.Length > 0 && Merchants.TownOf(world, slot).Id != town) other++;
         }
 
         if (total == 0) return "no shopkeeper is loaded around, so this will not continue until one is (only shopkeepers in the loaded area can be seen)";
 
         var parts = new List<string>();
         if (closed > 0) parts.Add($"{closed} closed");
-        if (broke > 0) parts.Add($"{broke} without money");
+        if (broke > 0) parts.Add($"{broke} that cannot pay for the goods");
         if (wander > 0) parts.Add($"{wander} caravans");
         if (unsafeCount > 0) parts.Add($"{unsafeCount} unsafe");
         if (away > 0) parts.Add($"{away} walked off");
@@ -1746,9 +2010,9 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
         bool logging = !_skipLogged.TryGetValue(me, out double lastLogged) || world.GameHours >= lastLogged + 0.5;
         for (int slot = 0; slot < table.HighWater; slot++)
         {
-            if (!Pays(world, slot, me))
+            if (!Pays(world, slot, me, config.Mod))
             {
-                if (logging && WhyNot(world, slot, me) is { } no) skipped.Add((Flat(table.Next[slot].Position, from), no));
+                if (logging && WhyNot(world, slot, me, config.Mod) is { } no) skipped.Add((Flat(table.Next[slot].Position, from), no));
                 continue;
             }
 
@@ -1760,10 +2024,14 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
 
             var there = table.Next[slot].Position;
             if (config.MaxDistance > 0 && Flat(there, from) > config.MaxDistance) continue;
-            if (town.Length > 0 && TownOf(world, there).Id != town) continue;
+            if (town.Length > 0 && Merchants.TownOf(world, slot).Id != town) continue;
 
             float distance = Flat(table.Next[slot].Position, from);
-            if (distance >= bestDistance) continue;
+            bool merchant = table.Cold(slot) is { IsPlayer: true };
+            // "merchants first": the nearest merchant wins over any nearer game shopkeeper
+            if (config.Mod == 2 && !merchant && best is { } have && table.Cold(have.Slot) is { IsPlayer: true }) continue;
+            bool beatsKind = config.Mod == 2 && merchant && best is { } held && table.Cold(held.Slot) is { IsPlayer: false };
+            if (!beatsKind && distance >= bestDistance) continue;
 
             bestDistance = distance;
             best = table.IdOf(slot);
@@ -1796,9 +2064,10 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
     /// offers Trade and is up, awake, not fighting and not caged. A shopkeeper asleep in bed counts as closed (around 23:00 to 06:00, by trader).
     /// </summary>
     public static bool CanTrade(World world, DialogueSystem dialogue, int slot) =>
-        dialogue.Trades(world, slot) && world.Characters.Cold(slot) is { } c
-        && c.Medical is not { Incapacitated: true } && !c.InCombat && !c.IsImprisoned
-        && !Meitou.Simulation.Carrying.CarrySystem.Asleep(world.Characters, slot);
+        world.Characters.Cold(slot) is { } c
+        && (c.IsPlayer ? Merchants.IsMerchant(world, slot) && Merchants.Open(world, slot) : dialogue.Trades(world, slot)
+            && c.Medical is not { Incapacitated: true } && !c.InCombat && !c.IsImprisoned
+            && !Meitou.Simulation.Carrying.CarrySystem.Asleep(world.Characters, slot));
 
     /// <summary>
     /// Whether a character who does not trade right now is probably a shopkeeper anyway: only characters with a Talk option can trade, and one that
@@ -1823,17 +2092,17 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
     /// <summary>
     /// The first check of <see cref="Pays"/> that turns the shopkeeper down, spelled out; null when it is not a shopkeeper at all.
     /// </summary>
-    static string? WhyNot(World world, int slot, int me)
+    static string? WhyNot(World world, int slot, int me, int autoMod = -1)
     {
         var table = world.Characters;
-        if (table.Cold(slot) is not { IsPlayer: false } cold || !table.Next[slot].Alive) return null;
+        if (table.Cold(slot) is not { } cold || !table.Next[slot].Alive || !Fits(world, slot, me, autoMod)) return null;
         if (TradeSystem.ShopOf(world, cold) is null) return null;
 
-        string name = $"{table.NameOf(table.IdOf(slot))} ({TownOf(world, table.Next[slot].Position).Name})";
+        string name = $"{table.NameOf(table.IdOf(slot))} ({Merchants.TownOf(world, slot).Name})";
         if (DialogueOf(world) is { } dialogue && !CanTrade(world, dialogue, slot))
             return LikelyShopkeeper(world, dialogue, slot) ? $"{name}: closed{(Meitou.Simulation.Carrying.CarrySystem.Asleep(table, slot) ? " (asleep)" : "")}" : null;
         if (world.Squads.Find(cold.SquadId) is not { } squad) return $"{name}: no squad";
-        if (squad.Money < MinMoney) return $"{name}: broke ({squad.Money})";
+        if (squad.Money < Need(world, slot, me)) return $"{name}: can't afford the goods ({squad.Money} gold, needs {Need(world, slot, me)})";
         if (Wanders(world, slot)) return $"{name}: wandering caravan";
 
         return Danger.Reason(world, slot, me) is { } why ? $"{name}: unsafe, {why}" : null;
@@ -1974,6 +2243,30 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
     /// <summary>
     /// Whether the seller or the storage holds an item matching <paramref name="text"/>.
     /// </summary>
+    /// <summary>
+    /// Whether the seller has something to sell from the storage (an entry of its list that it carries or the storage holds above the stock level to keep).
+    /// </summary>
+    static bool HasAny(World world, int slot, string site) => Entries(ItemOf(world, world.Characters.IdOf(slot))).Any(e => Has(world, slot, site, e));
+
+    /// <summary>
+    /// The storage the seller takes goods from: the job's storage while it has something to sell, else (with the seller's nearby-storage switch on) the
+    /// nearest storage of the seller's faction in its range and town rule that does.
+    /// </summary>
+    static string SourceOf(World world, int slot, string site)
+    {
+        if (world.Characters.Cold(slot) is not { } cold) return site;
+
+        var config = ConfigOf(world, world.Characters.IdOf(slot));
+        if (!config.Overflow || HasAny(world, slot, site)) return site;
+
+        foreach (string other in Overflow.Near(world, cold.Faction, site, false, config.OverRange, config.OverTown))
+        {
+            if (HasAny(world, slot, other)) return other;
+        }
+
+        return site;
+    }
+
     static bool Has(World world, int slot, string site, string text)
     {
         if (text.Length == 0) return false;

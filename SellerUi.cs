@@ -1,4 +1,4 @@
-using System.Numerics;
+﻿using System.Numerics;
 using Meitou.Game.Ui;
 using Meitou.Modding;
 using Meitou.Simulation;
@@ -240,7 +240,7 @@ public sealed class SellerUi(ModContext context) : IUiExtension
     /// </summary>
     const float DragScrollSpeed = 80;
 
-    string _frame = "", _fill = "", _input = "", _mini = "", _row = "", _dim = "", _panel = "", _title = "", _hint = "", _field = "", _button = "", _type = "", _accept = "", _cancel = "";
+    string _frame = "", _fill = "", _input = "", _mini = "", _row = "", _dim = "", _panel = "", _title = "", _hint = "", _redBox = "", _field = "", _button = "", _type = "", _accept = "", _cancel = "";
 
     /// <summary>
     /// The extension's id.
@@ -286,6 +286,7 @@ public sealed class SellerUi(ModContext context) : IUiExtension
             TextScale = 1.15f,
             TextAlign = "Left VCenter",
         });
+        _redBox = registration.RegisterStyle("seller-warn", new UiStyle { Background = new Vector4(0.80f, 0.22f, 0.14f, 0.30f) });
         _field = registration.RegisterStyle("seller-field", new UiStyle { Background = new Vector4(0.05f, 0.04f, 0.035f, 1), Text = new Vector4(0.686f, 0.651f, 0.545f, 1), TextScale = 1.15f });
         _nameBox = registration.RegisterStyle("seller-name-box", new UiStyle { Background = new Vector4(0.05f, 0.04f, 0.035f, 1), Text = new Vector4(0.851f, 0.808f, 0.722f, 1), TextScale = 1.15f, TextAlign = "Center VCenter" });
         _choice = registration.RegisterStyle("seller-choice", new UiStyle
@@ -363,6 +364,31 @@ public sealed class SellerUi(ModContext context) : IUiExtension
             context.LogError("ui: row buttons not registered: " + e);
         }
 
+        _assignHere = Reg(registration, "seller-assign-here", _ => _assignOpen = !_assignOpen && _stoWho.Count > 0);
+        _assignSeller = Reg(registration, "seller-assign-seller", _ => AssignHere(false));
+        _assignBuyer = Reg(registration, "seller-assign-buyer", _ => AssignHere(true));
+        // the Assign drop-down: a dark menu joined to the button, its rows plain bands
+        _menuBack = registration.RegisterStyle("seller-menu-back", new UiStyle { Background = new Vector4(0.078f, 0.067f, 0.055f, 1) });
+        _menuEdge = registration.RegisterStyle("seller-menu-edge", new UiStyle { Background = new Vector4(0.29f, 0.26f, 0.22f, 1) });
+        _rowHover = registration.RegisterStyle("seller-menu-row", new UiStyle { Background = new Vector4(0.078f, 0.067f, 0.055f, 1), Hover = new Vector4(0.165f, 0.133f, 0.094f, 1) });
+        _goldBar = registration.RegisterStyle("seller-menu-bar", new UiStyle { Background = new Vector4(0.078f, 0.067f, 0.055f, 1), Hover = new Vector4(0.77f, 0.63f, 0.38f, 1) });
+        try
+        {
+            foreach (string screenId in new[] { "storage", "storage-own" })
+            {
+                // a trade storage's window grows by a strip at its foot, and the Assign button sits in it: every storage window, ARRANGE or not
+                registration.AddScreenOverrides(screenId, "Root", GrowStorage);
+                // the window's content area and its ARRANGE button (where it has one) are read, not changed: the button is centred and sized to them
+                registration.AddScreenOverrides(screenId, "Content", screen => NoteWidget(ref _contentRect, ref _contentAt, screen));
+                registration.AddScreenOverrides(screenId, "ArrangeButton", screen => NoteWidget(ref _arrangeRect, ref _arrangeAt, screen));
+                registration.AddScreenControls(screenId, "Root", UiAnchorPlacement.Inside, StorageButton);
+            }
+        }
+        catch (Exception e)
+        {
+            context.LogError("ui: storage window button not registered: " + e);
+        }
+
         _type = Reg(registration, "seller-type", Typed);
         _del = Reg(registration, "seller-del", a =>
         {
@@ -396,9 +422,9 @@ public sealed class SellerUi(ModContext context) : IUiExtension
         for (int row = 0; row < WaitRows.Seller.Length; row++)
         {
             int r = row;
-            _waitOn[r] = Reg(registration, "seller-wait-on-" + r, _ => WaitRows.Seller[r].SetOn(SalesSettings.Current, !WaitRows.Seller[r].On(SalesSettings.Current)));
-            _waitLess[r] = Reg(registration, "seller-wait-less-" + r, _ => WaitRows.Seller[r].Step?.Invoke(SalesSettings.Current, -1));
-            _waitMore[r] = Reg(registration, "seller-wait-more-" + r, _ => WaitRows.Seller[r].Step?.Invoke(SalesSettings.Current, 1));
+            _waitOn[r] = Reg(registration, "seller-wait-on-" + r, _ => _cfg = _cfg with { Waits = WaitRows.Seller[r].SetOn(_cfg.Wait, !WaitRows.Seller[r].On(_cfg.Wait)) });
+            _waitLess[r] = Reg(registration, "seller-wait-less-" + r, _ => _cfg = _cfg with { Waits = WaitRows.Seller[r].Step?.Invoke(_cfg.Wait, -1) ?? _cfg.Waits });
+            _waitMore[r] = Reg(registration, "seller-wait-more-" + r, _ => _cfg = _cfg with { Waits = WaitRows.Seller[r].Step?.Invoke(_cfg.Wait, 1) ?? _cfg.Waits });
         }
         _itemsBack = Reg(registration, "seller-items-back", _ => _items = false);
         for (int kind = 0; kind < 4; kind++)
@@ -425,8 +451,13 @@ public sealed class SellerUi(ModContext context) : IUiExtension
                 _cfg = _cfg with { Town = _cfg.Town == towns[at].Id ? "" : towns[at].Id };
         });
         _townClear = Reg(registration, "seller-town-clear", _ => _cfg = _cfg with { Town = "" });
-        _townPrev = Reg(registration, "seller-town-prev", _ => _townAt = Math.Max(0, _townAt - 5));
-        _townNext = Reg(registration, "seller-town-next", _ => _townAt += 5);
+        _townPrev = Reg(registration, "seller-town-prev", _ => _townAt = Math.Max(0, _townAt - _townPage));
+        _townNext = Reg(registration, "seller-town-next", _ => _townAt += _townPage);
+        _ovOn = Reg(registration, "seller-over-on", _ => _cfg = _cfg with { Overflow = !_cfg.Overflow });
+        _ovRangeOn = Reg(registration, "seller-over-range-on", _ => _cfg = _cfg with { OverRange = _cfg.OverRange > 0 ? 0 : Overflow.DefaultRange });
+        _ovLess = Reg(registration, "seller-over-less", _ => StepOverflow(-1));
+        _ovMore = Reg(registration, "seller-over-more", _ => StepOverflow(1));
+        _ovTown = Reg(registration, "seller-over-town", _ => _cfg = _cfg with { OverTown = !_cfg.OverTown });
         _arrow = registration.RegisterStyle("seller-arrow", new UiStyle { Background = new Vector4(0.686f, 0.651f, 0.545f, 1) });
         _listBox = registration.RegisterStyle("seller-list-box", new UiStyle { Background = new Vector4(0.095f, 0.08f, 0.066f, 1) });
         _arrowOff = registration.RegisterStyle("seller-arrow-off", new UiStyle { Background = new Vector4(0.27f, 0.27f, 0.27f, 1) });
@@ -452,6 +483,9 @@ public sealed class SellerUi(ModContext context) : IUiExtension
         });
         _near = Reg(registration, "seller-near", _ => _cfg = _cfg with { Nearest = !_cfg.Nearest });
         _nearby = Reg(registration, "seller-nearby", _ => _cfg = _cfg with { Nearby = !_cfg.Nearby });
+        _modOn = Reg(registration, "seller-mod-on", _ => _cfg = _cfg with { Mod = _cfg.Mod == 0 ? 1 : 0 });
+        _modFirst = Reg(registration, "seller-mod-first", _ => { if (_cfg.Mod > 0) _cfg = _cfg with { Mod = _cfg.Mod == 2 ? 1 : 2 }; });
+        _modOnly = Reg(registration, "seller-mod-only", _ => { if (_cfg.Mod > 0) _cfg = _cfg with { Mod = _cfg.Mod == 3 ? 1 : 3 }; });
         _drop = Reg(registration, "seller-drop", _ =>
         {
             _dropOpen = !_dropOpen;
@@ -486,6 +520,9 @@ public sealed class SellerUi(ModContext context) : IUiExtension
         _cancelPick = Reg(registration, "seller-pick-cancel", _ => _picking = false);
         _accept = Reg(registration, "seller-accept", _ => Ask(false));
         _cancel = Reg(registration, "seller-cancel", _ => Close());
+        // the storage window's Assign menu is drawn on the popup layer, over the game's windows, where rows light under the pointer
+        string menu = registration.RegisterControl("seller-assign-menu", MenuWindow);
+        registration.Contribute(UiSlots.Overlay, frame => frame.CreateControl(menu), order: 121);
         string control = registration.RegisterControl("seller", Window);
         registration.Contribute(UiSlots.Overlay, frame => frame.CreateControl(control), order: 120);
     }
@@ -525,6 +562,205 @@ public sealed class SellerUi(ModContext context) : IUiExtension
             Action = _row,
         };
     }
+
+    /// <summary>
+    /// Whether <paramref name="screen"/> shows one of the player's trade storages; keeps its site and the selected characters (maybe none) for a press.
+    /// </summary>
+    bool StorageTarget(UiScreenContext screen)
+    {
+        Fit.Begin(screen.Frame);
+        if (screen.Building is not { } site) return false;
+
+        var machine = screen.Snapshot.Machines.FirstOrDefault(m => m.Site == site);
+        if (machine is null || !TradeJobsMod.Storages.Contains(machine.Record)) return false;
+
+        if (_stoSite != site) _assignOpen = false;
+        _stoSite = site;
+        _stoWho = screen.Snapshot.Characters.Where(c => c.IsPlayer && c.Selected).Select(c => c.Id).ToList();
+        if (_stoWho.Count == 0) _assignOpen = false;
+        return true;
+    }
+
+    /// <summary>
+    /// The Assign button's size in screen pixels: the game's button height and a width that fits any window (narrower when the window is).
+    /// </summary>
+    static (float Width, float Height, float Pad) AssignSize(float window) =>
+        (Math.Min(130 * Fit.K, window - 24 * Fit.K), 30 * Fit.K, 8 * Fit.K);
+
+    /// <summary>
+    /// A trade storage's window, taller by a strip at its foot that the Assign button sits in; its own content keeps its place.
+    /// </summary>
+    UiWidgetOverride? GrowStorage(UiScreenContext screen)
+    {
+        if (!StorageTarget(screen)) return null;
+
+        var (_, height, pad) = AssignSize(screen.Anchor.Width);
+        return new UiWidgetOverride { Bounds = screen.Anchor with { Height = screen.Anchor.Height + height + pad } };
+    }
+
+    /// <summary>
+    /// Keeps a widget's arranged rectangle and when it was seen; changes nothing.
+    /// </summary>
+    static UiWidgetOverride? NoteWidget(ref Meitou.Data.Ui.UiRect rect, ref long at, UiScreenContext screen)
+    {
+        rect = screen.Anchor;
+        at = Environment.TickCount64;
+        return null;
+    }
+
+    /// <summary>
+    /// Whether a widget noted by <see cref="NoteWidget"/> was seen in this arrange (within the last few frames).
+    /// </summary>
+    static bool Fresh(long at) => Environment.TickCount64 - at < 120;
+
+    /// <summary>
+    /// The Assign button's left edge, from the window's: centred on the window's content area, as its ARRANGE button is, and its width (ARRANGE's when
+    /// the window has one).
+    /// </summary>
+    (float Left, float Width) AssignAcross(UiScreenContext screen, float width)
+    {
+        if (Fresh(_arrangeAt) && _arrangeRect.Width > 0) width = _arrangeRect.Width;
+        float centre = Fresh(_contentAt) && _contentRect.Width > 0 ? _contentRect.X + _contentRect.Width / 2 : screen.Anchor.X + screen.Anchor.Width / 2;
+        return (centre - screen.Anchor.X - width / 2, width);
+    }
+
+    Meitou.Data.Ui.UiRect _contentRect, _arrangeRect;
+    long _contentAt, _arrangeAt;
+
+    /// <summary>
+    /// A placement in screen pixels (not this mod's windows' scale).
+    /// </summary>
+    static UiPlacement Px(float width, float height, UiLength left, UiLength top) =>
+        new(width, height, left, top);
+
+    /// <summary>
+    /// The Assign button, centred in the strip at the window's foot, with a drop-down mark; greyed while no character is selected.
+    /// </summary>
+    UiNode? StorageButton(UiScreenContext screen)
+    {
+        if (!StorageTarget(screen)) return null;
+
+        var (width, height, pad) = AssignSize(screen.Anchor.Width);
+        (float left, width) = AssignAcross(screen, width);
+        bool any = _stoWho.Count > 0;
+        var box = new UiNode("tradejobs-storage-assign", UiNodeKind.Panel)
+        {
+            Placement = Px(width, height, left, new UiLength(-(height + pad + 4 * Fit.K), 1)),
+            Style = _hint,
+            Pickable = false,
+        };
+        box.Children.Add(new UiNode("tradejobs-assign", UiNodeKind.Button)
+        {
+            Placement = Px(width, height, 0, 0),
+            Style = _mini,
+            Text = "Assign  ",
+            TextScale = Math.Clamp(height / 30f, 0.6f, 2f),
+            TextColour = any ? null : Greyed,
+            Tooltip = any ? "Gives the Seller or Buyer job here to the selected characters." : "Select the characters to assign first.",
+            Action = _assignHere,
+        });
+        float mark = 14 * Fit.K;
+        box.Children.Add(new UiNode("tradejobs-assign-mark", UiNodeKind.Image)
+        {
+            Placement = Px(mark, mark, new UiLength(width / 2 + 23 * Fit.K), (height - mark) / 2),
+            Image = System.IO.Path.Combine(context.Folder, "icons", _assignOpen ? "dropdown-up.png" : "dropdown.png"),
+            Pickable = false,
+        });
+
+        // where the menu goes, in screen pixels: joined to the button's lower edge, or its upper edge when the screen has no room below
+        float bx = screen.Anchor.X + left, buttonBottom = screen.Anchor.Y + screen.Anchor.Height - pad - 4 * Fit.K;
+        float edge = Math.Max(1, Fit.K), row = 28 * Fit.K, menuHeight = row * 2 + 6 * Fit.K + edge * 2;
+        bool room = buttonBottom + menuHeight + 6 * Fit.K <= screen.Frame.Viewport.Height;
+        _menuPlace = new(bx, room ? buttonBottom - edge : buttonBottom - height - menuHeight + edge, width, menuHeight);
+        _menuSeen = Environment.TickCount64;
+        return box;
+    }
+
+    /// <summary>
+    /// The Assign menu, while it is open and its storage window is shown: two rows on the popup layer at the place the button last gave.
+    /// </summary>
+    UiNode MenuWindow(UiFrameContext frame)
+    {
+        Fit.Begin(frame);
+        if (!_assignOpen || Environment.TickCount64 - _menuSeen > 250) return new UiNode("seller-assign-menu") { Visible = false };
+
+        var p = new Meitou.Data.Ui.UiRect(MathF.Round(_menuPlace.X), MathF.Round(_menuPlace.Y), MathF.Round(_menuPlace.Width), MathF.Round(_menuPlace.Height));
+        float k = Fit.K, edge = MathF.Round(Math.Max(1, k)), row = MathF.Round(28 * k), first = edge + MathF.Round(3 * k);
+        var root = new UiNode("seller-assign-menu") { Pickable = false, Layer = UiOverlayLayer.Popup };
+        var box = new UiNode("tradejobs-storage-choices", UiNodeKind.Panel) { Placement = new UiPlacement(p.Width, p.Height, p.X, p.Y), Style = _menuEdge };
+        box.Children.Add(new UiNode("tradejobs-storage-choices-fill", UiNodeKind.Panel)
+        {
+            Placement = new UiPlacement(p.Width - edge * 2, p.Height - edge * 2, edge, edge),
+            Style = _menuBack,
+            Pickable = false,
+        });
+        MenuRow(box, "seller", "Seller", "tag", "The selected characters take the Seller job and sell from this storage.", _assignSeller, p.Width, row, edge, first);
+        MenuRow(box, "buyer", "Buyer", "bag", "The selected characters take the Buyer job and buy goods from traders into this storage.", _assignBuyer, p.Width, row, edge, first + row);
+        // a hairline between the two rows
+        box.Children.Add(new UiNode("tradejobs-menu-line", UiNodeKind.Panel)
+        {
+            Placement = new UiPlacement(p.Width - MathF.Round(16 * k), edge, MathF.Round(8 * k), first + row),
+            Style = _menuEdge,
+            Pickable = false,
+        });
+        root.Children.Add(box);
+        return root;
+    }
+
+    /// <summary>
+    /// One row of the Assign menu: an icon and a label; under the pointer the row lights and a gold bar shows at its left edge.
+    /// </summary>
+    void MenuRow(UiNode box, string id, string label, string icon, string tip, string action, float width, float row, float edge, float top)
+    {
+        // the icon is drawn at one of the sizes it was made in, whole pixels on whole pixels, so it is never scaled and stays sharp
+        int[] made = [16, 20, 24, 28, 32];
+        int icons = made.MinBy(n => Math.Abs(n - 16 * Fit.K));
+        float k = Fit.K, inner = width - edge * 2, bar = MathF.Round(3 * k);
+        // the bar lies under the row, as wide as it: only its left edge shows past the row, and both light while the pointer is over them
+        box.Children.Add(new UiNode("tradejobs-menu-bar-" + id, UiNodeKind.Button) { Placement = new UiPlacement(inner, row, edge, top), Style = _goldBar, Pickable = false });
+        box.Children.Add(new UiNode("tradejobs-menu-" + id, UiNodeKind.Button)
+        {
+            Placement = new UiPlacement(inner - bar, row, edge + bar, top),
+            Style = _rowHover,
+            Tooltip = tip,
+            Action = action,
+        });
+        box.Children.Add(new UiNode("tradejobs-menu-icon-" + id, UiNodeKind.Image)
+        {
+            Placement = new UiPlacement(icons, icons, edge + MathF.Round(10 * k), top + MathF.Floor((row - icons) / 2)),
+            Image = System.IO.Path.Combine(context.Folder, "icons", icon + "-" + icons + ".png"),
+            Pickable = false,
+        });
+        box.Children.Add(new UiNode("tradejobs-menu-label-" + id, UiNodeKind.Label)
+        {
+            Placement = new UiPlacement(inner - MathF.Round(36 * k), row, edge + MathF.Round(34 * k), top),
+            Style = _hint,
+            Text = label,
+            Pickable = false,
+        });
+    }
+
+    Meitou.Data.Ui.UiRect _menuPlace;
+    long _menuSeen;
+
+    string _menuBack = "", _menuEdge = "", _rowHover = "", _goldBar = "";
+
+    /// <summary>
+    /// Gives the chosen job here to the characters that were selected when the button was built, and folds the choices away.
+    /// </summary>
+    void AssignHere(bool buyer)
+    {
+        _assignOpen = false;
+        if (_stoSite is not { } site || _stoWho.Count == 0) return;
+
+        if (buyer) context.Enqueue(new AssignBuyerCommand(_stoWho, site) { Tick = context.Tick });
+        else context.Enqueue(new AssignSellerCommand(_stoWho, site) { Tick = context.Tick });
+    }
+
+    string? _stoSite;
+    List<CharacterId> _stoWho = [];
+    string _assignHere = "", _assignSeller = "", _assignBuyer = "";
+    bool _assignOpen;
 
     /// <summary>
     /// The storage panel's button: gives the seller job here to the selected characters (host thread; reads the snapshot only).
@@ -582,7 +818,17 @@ public sealed class SellerUi(ModContext context) : IUiExtension
     /// The shopkeepers, nearest to the seller first.
     /// </summary>
     List<SalesSystem.TraderInfo> Candidates() =>
-        [.. (TradeViews.Sell?.Traders ?? []).OrderBy(t => Vector3.DistanceSquared(t.Position, _where))];
+        [.. Usable().OrderBy(t => Vector3.DistanceSquared(t.Position, _where))];
+
+    /// <summary>
+    /// The traders the seller may use: merchants of other mods only when the seller is set to use them.
+    /// </summary>
+    IEnumerable<SalesSystem.TraderInfo> Usable() => (TradeViews.Sell?.Traders ?? []).Where(t => t.Kind == 0 || _cfg.Mod > 0);
+
+    /// <summary>
+    /// Whether the merchant switches show: Fiefdom is loaded and one of its merchants stands in the world (or the seller already uses them).
+    /// </summary>
+    bool ModShown => _cfg.Mod > 0 || FiefdomBridge.Installed && (TradeViews.Sell?.Traders ?? []).Any(t => t.Kind != 0);
 
     /// <summary>
     /// The index in <paramref name="all"/> of the trader the seller has now (the one picked here, else the saved one); -1 for none.
@@ -668,14 +914,20 @@ public sealed class SellerUi(ModContext context) : IUiExtension
     /// The registered actions of the rules view.
     /// </summary>
     string _rulesOpen = "", _rulesBack = "", _tripOn = "", _recOn = "", _maxOn = "", _maxLess = "", _maxMore = "", _distOn = "", _distLess = "", _distMore = "",
-        _townChosen = "", _townPick = "", _townClear = "", _townPrev = "", _townNext = "";
+        _townChosen = "", _townPick = "", _townClear = "", _townPrev = "", _townNext = "", _modOn = "", _modFirst = "", _modOnly = "",
+        _ovOn = "", _ovRangeOn = "", _ovLess = "", _ovMore = "", _ovTown = "";
+
+    /// <summary>
+    /// How many towns the rules view lists at a time (the town list gets shorter when more rows are shown above it).
+    /// </summary>
+    int _townPage = 5;
 
     /// <summary>
     /// The towns the traders of the world stand in, by name, with how many traders each has.
     /// </summary>
     List<(string Id, string Name, int Count)> Towns() =>
     [
-        .. (TradeViews.Sell?.Traders ?? []).Where(t => t.TownId.Length > 0)
+        .. Usable().Where(t => t.TownId.Length > 0)
             .GroupBy(t => t.TownId)
             .Select(g => (g.Key, g.First().TownName.Length > 0 ? g.First().TownName : g.Key, g.Count()))
             .OrderBy(t => t.Item2, StringComparer.OrdinalIgnoreCase),
@@ -707,6 +959,17 @@ public sealed class SellerUi(ModContext context) : IUiExtension
     }
 
     /// <summary>
+    /// Steps the overflow range through its choices; stepping while it is off (no limit) switches it on.
+    /// </summary>
+    void StepOverflow(int by)
+    {
+        var steps = Overflow.RangeSteps;
+        int at = _cfg.OverRange > 0 ? Array.FindIndex(steps, d => Math.Abs(d - _cfg.OverRange) < 1) : 1;
+        if (at < 0) at = 1;
+        _cfg = _cfg with { OverRange = steps[Math.Clamp(at + by, 0, steps.Length - 1)] };
+    }
+
+    /// <summary>
     /// Steps the distance limit; stepping while it is off switches it on.
     /// </summary>
     void StepDistance(int by)
@@ -722,9 +985,13 @@ public sealed class SellerUi(ModContext context) : IUiExtension
     /// </summary>
     UiNode RulesPanel(string name)
     {
-        const float rowHeight = 36, btn = 34, onWidth = 56, townRows = 5, buttonHeight = 36, top0 = 62;
+        const float rowHeight = 36, btn = 34, onWidth = 56, buttonHeight = 36, top0 = 62, note = 14, grp = 14;
         var culture = System.Globalization.CultureInfo.InvariantCulture;
-        float townTop = top0 + rowHeight * 8 + 8;
+        int mod = ModShown ? 3 : 0, extra = mod + 3;
+        float townRows = extra >= 6 ? 3 : 4;
+        _townPage = (int)townRows;
+        int groups = mod > 0 ? 2 : 1;
+        float townTop = top0 + note + grp * (groups + 1) + rowHeight * (7 + extra) + 8;
         float neverTop = townTop + (townRows + 1) * rowHeight + 16;
         float height = neverTop + rowHeight * 2 + 8 + buttonHeight + Margin;
         var panel = Shell("seller-panel", Fit.P(Width, height, Left: new UiLength(-Width / 2, 0.5f), Top: new UiLength(-height / 2, 0.5f)));
@@ -735,16 +1002,31 @@ public sealed class SellerUi(ModContext context) : IUiExtension
         const float valueWidth = 96;
         float valueLeft = onLeft - 8 - valueWidth;
         // value: the part of the rule that can be changed, in a box; a rule that is off is greyed whole
-        void Row(int row, string label, string? value, bool on, string toggle, string less, string more)
+        void Row(int row, string label, string? value, bool on, string toggle, string less, string more, string tip = "")
         {
-            float y = top0 + row * rowHeight;
+            // the merchant rules and the overflow rules are each a group: a gap before it and a box behind it
+            float y = top0 + row * rowHeight + (row > 0 ? note : 0) + grp * ((mod > 0 && row >= 6 ? 1 : 0) + (row >= 6 + mod ? 1 : 0));
             var text = on ? (Vector4?)null : Greyed;
+            // with no trader chosen and the nearest-trader rule off, nothing runs: every other rule says so
+            bool dead = row > 0 && _cfg.Trader == 0 && !_cfg.Nearby;
+            if (dead && tip.Length == 0) tip = "This does nothing until you select a trader or enable nearest trader.";
+            float shift = dead ? 14 : 0;
+            if (dead)
+                panel.Children.Add(new UiNode("rule-warn-" + row, UiNodeKind.Label)
+                {
+                    Placement = Fit.P(14, rowHeight - 2, Left: Margin, Top: y),
+                    Style = _hint,
+                    TextColour = new Vector4(0.92f, 0.28f, 0.2f, 1),
+                    Text = "!",
+                    Tooltip = tip,
+                });
             panel.Children.Add(new UiNode("rule-label-" + row, UiNodeKind.Label)
             {
-                Placement = Fit.P((value is null ? onLeft : valueLeft) - Margin - 8, rowHeight - 2, Left: Margin, Top: y),
+                Placement = Fit.P((value is null ? onLeft : valueLeft) - Margin - 8 - shift, rowHeight - 2, Left: Margin + shift, Top: y),
                 Style = _hint,
                 TextColour = text,
                 Text = label,
+                Tooltip = tip,
             });
             if (value is not null)
             {
@@ -759,23 +1041,45 @@ public sealed class SellerUi(ModContext context) : IUiExtension
                 });
             }
 
-            panel.Children.Add(Small("rule-on-" + row, on ? "ON" : "OFF", toggle, "", onLeft, y, onWidth));
+            panel.Children.Add(Small("rule-on-" + row, on ? "ON" : "OFF", toggle, "", onLeft, y, onWidth, tip));
             if (less.Length == 0) return;
 
             panel.Children.Add(Small("rule-less-" + row, "<", less, "", stepLeft, y, btn));
             panel.Children.Add(Small("rule-more-" + row, ">", more, "", right - btn, y, btn));
         }
 
-        Row(0, "No trader chosen: use the nearest trader", null, _cfg.Nearby, _nearby, "", "");
-        Row(1, "Chosen trader closed or broke: use the nearest trader", null, _cfg.Nearest, _near, "", "");
+        // a soft box behind each group of rules that go together
+        void GroupBox(string id, int firstRow)
+        {
+            float top = top0 + firstRow * rowHeight + note + grp * ((mod > 0 && firstRow >= 6 ? 1 : 0) + (firstRow >= 6 + mod ? 1 : 0)) - 5;
+            panel.Children.Add(new UiNode(id, UiNodeKind.Panel) { Placement = Fit.P(Width - Margin * 2 + 12, rowHeight * 3 + 6, Left: Margin - 6, Top: top), Style = _edge, Pickable = false });
+        }
+
+        if (mod > 0) GroupBox("rule-group-merchants", 6);
+        GroupBox("rule-group-overflow", 6 + mod);
+        // the first rule is the only way to a trader when none is chosen: boxed on its own, red while it is off
+        panel.Children.Add(new UiNode("rule-group-nearby", UiNodeKind.Panel) { Placement = Fit.P(Width - Margin * 2 + 12, rowHeight + 2, Left: Margin - 6, Top: top0 - 5), Style = _cfg.Nearby ? _edge : _redBox, Pickable = false });
+        Row(0, "No trader chosen: use the nearest trader", null, _cfg.Nearby, _nearby, "", "", "Needs this ON, or a trader chosen below. With both missing the seller does nothing.");
+        Row(1, "Chosen trader closed or broke: use nearest", null, _cfg.Nearest, _near, "", "");
         Row(2, "Give up a trip longer than", _cfg.Trip.ToString("0.##", culture) + " h", _cfg.TripOn, _tripOn, _tripLess, _tripMore);
-        Row(3, "Look at a broke trader again every", _cfg.Recheck.ToString("0.##", culture) + " h", _cfg.RecheckOn, _recOn, _less, _more);
-        Row(4, "Try at most this many traders per trip", _cfg.MaxTraders > 0 ? _cfg.MaxTraders.ToString(culture) : "N", _cfg.MaxTraders > 0, _maxOn, _maxLess, _maxMore);
-        Row(5, "Only traders within about", _cfg.MaxDistance > 0 ? (_cfg.MaxDistance / 100).ToString("0", culture) + " m" : "N m", _cfg.MaxDistance > 0, _distOn, _distLess, _distMore);
-        Row(6, "Only traders in the chosen trader's town", null, _cfg.Town == SellerConfig.ChosenTown, _townChosen, "", "");
+        Row(3, "Try at most this many traders per trip", _cfg.MaxTraders > 0 ? _cfg.MaxTraders.ToString(culture) : "N", _cfg.MaxTraders > 0, _maxOn, _maxLess, _maxMore);
+        Row(4, "Only traders within about", _cfg.MaxDistance > 0 ? (_cfg.MaxDistance / 100).ToString("0", culture) + " m" : "N m", _cfg.MaxDistance > 0, _distOn, _distLess, _distMore);
+        Row(5, "Only traders in the chosen trader's town", null, _cfg.Town == SellerConfig.ChosenTown, _townChosen, "", "");
+        if (mod > 0)
+        {
+            Row(6, "Also use Fiefdom town merchants", null, _cfg.Mod > 0, _modOn, "", "");
+            Row(7, "  Merchants first (before game shopkeepers)", null, _cfg.Mod == 2, _modFirst, "", "");
+            Row(8, "  Only merchants", null, _cfg.Mod == 3, _modOnly, "", "");
+        }
+
+        string overRange = _cfg.OverRange > 0 ? (_cfg.OverRange / 100).ToString("0", culture) + " m" : "no limit";
+        Row(6 + mod, "Storage empty: also use nearby storages", null, _cfg.Overflow, _ovOn, "", "");
+        Row(7 + mod, "  Only storages within about", overRange, _cfg.Overflow && _cfg.OverRange > 0, _ovRangeOn, _ovLess, _ovMore);
+        Row(8 + mod, "  Only storages in the same town or outpost", null, _cfg.Overflow && _cfg.OverTown, _ovTown, "", "");
+
         var towns = Towns();
         string picked = _cfg.Town.Length == 0 || _cfg.Town == SellerConfig.ChosenTown ? "any" : towns.FirstOrDefault(t => t.Id == _cfg.Town).Name ?? _cfg.Town;
-        float yTown = top0 + rowHeight * 7;
+        float yTown = top0 + note + grp * (groups + 1) + rowHeight * (6 + extra);
         bool townOn = _cfg.Town.Length > 0;
         float townLeft = valueLeft - 104, townWidth = right - btn - 8 - townLeft;
         panel.Children.Add(new UiNode("rule-town-label", UiNodeKind.Label)
@@ -916,6 +1220,16 @@ public sealed class SellerUi(ModContext context) : IUiExtension
     /// What in the settings could send the character off into danger: a trip with no time limit, a trader picked by itself with no distance or town
     /// limit.
     /// </summary>
+    List<string> StockRisks() =>
+        TradeViews.Sell?.StockSellers.Contains(_openLasting) == true && !_list.Any(e => SellEntry.Parse(e).Keep > 0)
+            ? ["~ TOWN STOCK: this storage is a Fiefdom town's stock and no amount is kept in it, so everything in it may be sold, leaving the town's merchants with nothing."]
+            : [];
+
+    List<string> NoTrader() =>
+        _cfg.Trader == 0 && !_cfg.Nearby
+            ? ["? NO TRADER: none is chosen and \"use the nearest trader\" is off.", "? This job will never leave to trade. Choose one or turn it on."]
+            : [];
+
     List<string> Risks()
     {
         var risks = new List<string>();
@@ -938,7 +1252,9 @@ public sealed class SellerUi(ModContext context) : IUiExtension
     void Ask(bool copy)
     {
         _warnCopy = copy;
-        var risks = SalesSettings.Current.WarnRisky ? Risks() : [];
+        var risks = NoTrader();
+        if (SalesSettings.Current.WarnRisky) risks.AddRange(Risks());
+        if (SalesSettings.Current.WarnTownStock) risks.AddRange(StockRisks());
         if (risks.Count == 0)
         {
             _warn = null;
@@ -956,7 +1272,11 @@ public sealed class SellerUi(ModContext context) : IUiExtension
     /// </summary>
     void Proceed()
     {
-        if (_warn is not null && _warnHide) SalesSettings.Current.WarnRisky = false;
+        if (_warn is not null && _warnHide)
+        {
+            if (_warn.Any(l => l.StartsWith("! ", StringComparison.Ordinal))) SalesSettings.Current.WarnRisky = false;
+            if (_warn.Any(l => l.StartsWith("~ ", StringComparison.Ordinal))) SalesSettings.Current.WarnTownStock = false;
+        }
 
         _warn = null;
         if (_warnCopy) CopyToOthers();
@@ -970,7 +1290,9 @@ public sealed class SellerUi(ModContext context) : IUiExtension
     {
         const float lineHeight = 30, buttonHeight = 36, top0 = 78;
         var lines = _warn ?? [];
-        float height = top0 + lineHeight * (lines.Count + 2) + 16 + 36 + buttonHeight + Margin;
+        // the no-trader notice is not a risk the Warnings setting covers, so it has no "Don't show this again"
+        bool noTraderOnly = lines.Count > 0 && lines.All(l => l.StartsWith("? ", StringComparison.Ordinal));
+        float height = top0 + lineHeight * (lines.Count + 2) + 16 + (noTraderOnly ? 0 : 36) + buttonHeight + Margin;
         var panel = Shell("seller-panel", Fit.P(Width, height, Left: new UiLength(-Width / 2, 0.5f), Top: new UiLength(-height / 2, 0.5f)));
         // a red band behind the title and a red edge round the window: this is a danger, not a hint
         panel.Children.Add(new UiNode("seller-warn-band", UiNodeKind.Panel) { Placement = Fit.P(new UiLength(-2, 1), 45, Left: 1, Top: 1), Style = _dangerBand, Pickable = false });
@@ -978,12 +1300,13 @@ public sealed class SellerUi(ModContext context) : IUiExtension
         panel.Children.Add(new UiNode("seller-warn-edge-b", UiNodeKind.Panel) { Placement = Fit.P(UiLength.Fill, 2, Left: 0, Top: new UiLength(-2, 1)), Style = _dangerEdge, Pickable = false });
         panel.Children.Add(new UiNode("seller-warn-edge-l", UiNodeKind.Panel) { Placement = Fit.P(2, UiLength.Fill, Left: 0, Top: 0), Style = _dangerEdge, Pickable = false });
         panel.Children.Add(new UiNode("seller-warn-edge-r", UiNodeKind.Panel) { Placement = Fit.P(2, UiLength.Fill, Left: new UiLength(-2, 1), Top: 0), Style = _dangerEdge, Pickable = false });
-        AddTitle(panel, "DANGER: RISKY SETTINGS");
+        bool stockOnly = lines.Count > 0 && lines.All(l => l.StartsWith("~ ", StringComparison.Ordinal));
+        AddTitle(panel, noTraderOnly ? "WARNING: NO TRADER" : stockOnly ? "WARNING: TOWN STOCK" : "DANGER: RISKY SETTINGS");
         panel.Children.Add(new UiNode("seller-warn-head", UiNodeKind.Label)
         {
             Placement = Fit.P(Width - Margin * 2, lineHeight, Left: Margin, Top: top0),
             Style = _danger,
-            Text = "YOUR CHARACTER COULD RUN OFF AND BE KILLED.",
+            Text = noTraderOnly ? "THIS JOB WILL NOT TRADE ANYTHING." : stockOnly ? "THE TOWN'S SHELVES COULD BE EMPTIED." : "YOUR CHARACTER COULD RUN OFF AND BE KILLED.",
         });
         for (int i = 0; i < lines.Count; i++)
             panel.Children.Add(new UiNode("seller-warn-" + i, UiNodeKind.Label)
@@ -996,15 +1319,18 @@ public sealed class SellerUi(ModContext context) : IUiExtension
             });
 
         float tickTop = top0 + lineHeight * (lines.Count + 2) + 16;
-        panel.Children.Add(Rim("seller-warn-rim", 28, 28, Margin, tickTop, _input));
-        panel.Children.Add(Small("seller-warn-tick", _warnHide ? "x" : "", _warnTick, "", Margin, tickTop, 28));
-        panel.Children.Add(new UiNode("seller-warn-tick-text", UiNodeKind.Label)
+        if (!noTraderOnly)
         {
-            Placement = Fit.P(300, 28, Left: Margin + 38, Top: tickTop),
-            Style = _hint,
-            Text = "Don't show this again",
-            Pickable = false,
-        });
+            panel.Children.Add(Rim("seller-warn-rim", 28, 28, Margin, tickTop, _input));
+            panel.Children.Add(Small("seller-warn-tick", _warnHide ? "x" : "", _warnTick, "", Margin, tickTop, 28));
+            panel.Children.Add(new UiNode("seller-warn-tick-text", UiNodeKind.Label)
+            {
+                Placement = Fit.P(300, 28, Left: Margin + 38, Top: tickTop),
+                Style = _hint,
+                Text = "Don't show this again",
+                Pickable = false,
+            });
+        }
         float buttonTop = height - Margin - buttonHeight;
         panel.Children.Add(Button("seller-warn-back", "BACK", _warnBack, Width - Margin - 140 - 190 - 10, buttonTop, 140));
         panel.Children.Add(Button("seller-warn-set", "SET ANYWAY", _warnSet, Width - Margin - 190, buttonTop, 190, new Vector4(0.95f, 0.38f, 0.28f, 1)));
@@ -1259,10 +1585,10 @@ public sealed class SellerUi(ModContext context) : IUiExtension
         var rows = WaitRows.Seller;
         float height = top0 + rowHeight * rows.Length + 40 + buttonHeight + Margin;
         var panel = Shell("seller-panel", Fit.P(Width, height, Left: new UiLength(-Width / 2, 0.5f), Top: new UiLength(-height / 2, 0.5f)));
-        AddTitle(panel, "WAIT CONFIGURATION (all sellers)");
+        AddTitle(panel, "WAIT CONFIGURATION (this seller)");
         float right = Width - Margin;
         float stepLeft = right - btn * 2 - 4, onLeft = stepLeft - 8 - onWidth, valueLeft = onLeft - 8 - valueWidth;
-        var settings = SalesSettings.Current;
+        var settings = _cfg.Wait;
         for (int i = 0; i < rows.Length; i++)
         {
             var row = rows[i];
@@ -1300,7 +1626,7 @@ public sealed class SellerUi(ModContext context) : IUiExtension
         {
             Placement = Fit.P(Width - Margin * 2, rowHeight - 2, Left: Margin, Top: top0 + rowHeight * rows.Length + 8),
             Style = _hint,
-            Text = "A job that waits pauses, so the character can do other work.",
+            Text = "A job that waits pauses, so the character can do other work. SET applies it.",
         });
         panel.Children.Add(Button("seller-wait-back", "BACK", _waitBack, Width - Margin - 140, height - Margin - buttonHeight, 140));
         return panel;

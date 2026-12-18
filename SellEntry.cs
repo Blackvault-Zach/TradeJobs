@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using Meitou.Simulation.Items;
 
 namespace TradeJobs;
@@ -6,9 +6,10 @@ namespace TradeJobs;
 /// <summary>
 /// One entry of a seller's list: what it sells, and its own options. Saved as <c>[!]text[~k50][~g60]</c>: a leading <c>!</c> is off; <c>text</c> is part
 /// of an item's name, or <c>#Weapon</c> and its like for every item of a record type; <c>~k</c> is how many to keep in the storage; <c>~g</c> is the highest grade (as a gear level) of this item that is sold,
-/// which wins over the general limit of the settings (0, or none, for no limit of its own).
+/// which wins over the general limit of the settings (0, or none, for no limit of its own). A buyer's entry may also have <c>~s&lt;storage id&gt;</c>: the storage its goods go to
+/// (empty: the storage of the buyer's job).
 /// </summary>
-public readonly record struct SellEntry(bool On, string Text, int Keep, int MaxGrade)
+public readonly record struct SellEntry(bool On, string Text, int Keep, int MaxGrade, string Site = "")
 {
     /// <summary>
     /// The mark that starts an entry's option.
@@ -103,22 +104,29 @@ public readonly record struct SellEntry(bool On, string Text, int Keep, int MaxG
         bool on = !raw.StartsWith('!');
         string[] parts = (on ? raw : raw[1..]).Split(Mark);
         int keep = 0, grade = 0;
+        string site = "";
         for (int i = 1; i < parts.Length; i++)
         {
             string p = parts[i].Trim();
+            if (p.Length >= 2 && p[0] == 's')
+            {
+                site = p[1..];
+                continue;
+            }
+
             if (p.Length < 2 || !int.TryParse(p.AsSpan(1), out int n) || n < 0) continue;
 
             if (p[0] == 'k') keep = n;
             else if (p[0] == 'g') grade = n;
         }
 
-        return new(on, parts[0].Trim(), keep, grade);
+        return new(on, parts[0].Trim(), keep, grade, site);
     }
 
     /// <summary>
     /// The entry as it is saved.
     /// </summary>
-    public string Format() => (On ? "" : "!") + Text + (Keep > 0 ? Mark + "k" + Keep : "") + (MaxGrade > 0 ? Mark + "g" + MaxGrade : "");
+    public string Format() => (On ? "" : "!") + Text + (Keep > 0 ? Mark + "k" + Keep : "") + (MaxGrade > 0 ? Mark + "g" + MaxGrade : "") + (Site.Length > 0 ? Mark + "s" + Site : "");
 
     /// <summary>
     /// Whether the grade limits let an item be sold: the entry's own limit when it has one, else the general limit of the settings for the item's kind.

@@ -71,7 +71,8 @@ static class NativeRowButton
             var draw = AccessTools.Method(__instance.GetType(), "DrawControlSlice");
             if (draw is null) return;
 
-            var mouse = AccessTools.Property(playerType, "Mouse")?.GetValue(player) ?? default(Vector2);
+            // the interface keeps the pointer in a field, not a property: read as a property it was always (0, 0), so no hover ever lit
+            var mouse = AccessTools.Field(playerType, "Mouse")?.GetValue(player) ?? AccessTools.Property(playerType, "Mouse")?.GetValue(player) ?? default(Vector2);
             string? action = AccessTools.Property(playerType, "SpeedButtonAction")?.GetValue(player) as string;
             object pixels = AccessTools.Property(playerType, "StandardPixels")?.GetValue(player) ?? 0f;
             draw.Invoke(__instance, [player, null, width, height, mine, mouse, action, pixels, false, false, false]);

@@ -35,6 +35,11 @@ sealed class TradeView
     public IReadOnlyDictionary<ulong, TradeStats> Stats { get; init; } = new Dictionary<ulong, TradeStats>();
 
     public CharacterId? InspectedTrader { get; init; }
+
+    /// <summary>
+    /// The lasting ids of the sellers whose storage is a Fiefdom town stock.
+    /// </summary>
+    public ulong[] StockSellers { get; init; } = [];
 }
 
 /// <summary>
@@ -255,8 +260,8 @@ sealed class TradeViewSource : ISnapshotSource, IPausedCommandHandler, IModSaveD
         _logVersion = log;
         _synced = synced;
         _last = new TradeExtra(
-            sell is null ? null : new TradeView { Epoch = RuntimeHelpers.GetHashCode(sell), Stamp = sell.Stamp, Traders = [.. sell.Traders], Items = sell.Items, Stats = sell.Stats, InspectedTrader = sell.InspectedTrader },
-            buy is null ? null : new TradeView { Epoch = RuntimeHelpers.GetHashCode(buy), Stamp = buy.Stamp, Traders = [.. buy.Traders.Select(t => new SalesSystem.TraderInfo(t.Id, t.Lasting, t.Name, t.Position, t.Money, t.TownId, t.TownName))], Items = buy.Items, Stats = buy.Stats, InspectedTrader = buy.InspectedTrader },
+            sell is null ? null : new TradeView { Epoch = RuntimeHelpers.GetHashCode(sell), Stamp = sell.Stamp, Traders = [.. sell.Traders], Items = sell.Items, Stats = sell.Stats, InspectedTrader = sell.InspectedTrader, StockSellers = sell.StockSellers },
+            buy is null ? null : new TradeView { Epoch = RuntimeHelpers.GetHashCode(buy), Stamp = buy.Stamp, Traders = [.. buy.Traders.Select(t => new SalesSystem.TraderInfo(t.Id, t.Lasting, t.Name, t.Position, t.Money, t.TownId, t.TownName, t.Kind))], Items = buy.Items, Stats = buy.Stats, InspectedTrader = buy.InspectedTrader },
             TradeLog.Snapshot(), synced);
         return _last;
     }
@@ -336,6 +341,7 @@ sealed class TradeExtraCodec : ISnapshotExtraCodec<TradeExtra>
             writer.Write(t.Money);
             writer.Write(t.TownId ?? "");
             writer.Write(t.TownName ?? "");
+            writer.Write(t.Kind);
         }
 
         writer.Write(view.Items.Count);
@@ -366,6 +372,9 @@ sealed class TradeExtraCodec : ISnapshotExtraCodec<TradeExtra>
             writer.Write(id.Slot);
             writer.Write(id.Generation);
         }
+
+        writer.Write(view.StockSellers.Length);
+        foreach (ulong lasting in view.StockSellers) writer.Write(lasting);
     }
 
     static TradeView? ReadView(BinaryReader reader)
@@ -381,7 +390,7 @@ sealed class TradeExtraCodec : ISnapshotExtraCodec<TradeExtra>
             ulong lasting = reader.ReadUInt64();
             string name = reader.ReadString();
             var at = new Vector3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
-            traders[i] = new SalesSystem.TraderInfo(id, lasting, name, at, reader.ReadInt64(), reader.ReadString(), reader.ReadString());
+            traders[i] = new SalesSystem.TraderInfo(id, lasting, name, at, reader.ReadInt64(), reader.ReadString(), reader.ReadString(), reader.ReadByte());
         }
 
         var items = new Dictionary<ulong, string>();
@@ -397,6 +406,8 @@ sealed class TradeExtraCodec : ISnapshotExtraCodec<TradeExtra>
         }
 
         CharacterId? inspected = reader.ReadBoolean() ? new CharacterId(reader.ReadInt32(), reader.ReadInt32()) : null;
-        return new TradeView { Epoch = epoch, Stamp = stamp, Traders = traders, Items = items, Stats = stats, InspectedTrader = inspected };
+        var stockSellers = new ulong[Count(reader)];
+        for (int i = 0; i < stockSellers.Length; i++) stockSellers[i] = reader.ReadUInt64();
+        return new TradeView { Epoch = epoch, Stamp = stamp, Traders = traders, Items = items, Stats = stats, InspectedTrader = inspected, StockSellers = stockSellers };
     }
 }

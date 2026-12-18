@@ -1,4 +1,4 @@
-namespace TradeJobs;
+﻿namespace TradeJobs;
 
 /// <summary>
 /// A seller's saved settings, one string kept with the character: the trader it sells to, the nearest-trader switches, the trader rules and the item
@@ -16,9 +16,10 @@ namespace TradeJobs;
 /// <param name="MaxDistance">The farthest (world units) a trader the seller picks by itself may be from the seller, 0 for no limit.</param>
 /// <param name="Town">Traders the seller picks by itself must stand in this town: a town's id (see <see cref="TownKey"/>), <see cref="ChosenTown"/> for the
 /// town of the chosen trader, empty for any town.</param>
+/// <param name="Waits">The character's own wait settings (null: the values of the mod's settings, until they are changed).</param>
 public sealed record SellerConfig(
     ulong Trader, bool Nearest, string List, double Recheck = 8, bool Nearby = false, double Trip = 2,
-    bool RecheckOn = true, bool TripOn = true, int MaxTraders = 0, double MaxDistance = 0, string Town = "")
+    bool RecheckOn = true, bool TripOn = true, int MaxTraders = 0, double MaxDistance = 0, string Town = "", WaitSet? Waits = null, int Mod = 0, bool Overflow = false, double OverRange = TradeJobs.Overflow.DefaultRange, bool OverTown = false)
 {
     /// <summary>
     /// The <see cref="Town"/> value for the town the chosen trader stands in.
@@ -65,6 +66,11 @@ public sealed record SellerConfig(
                 case "x": if (int.TryParse(value, out int count) && count >= 0) result = result with { MaxTraders = count }; break;
                 case "d": if (double.TryParse(value, System.Globalization.NumberStyles.Float, culture, out double far) && far >= 0) result = result with { MaxDistance = far }; break;
                 case "w": result = result with { Town = value }; break;
+                case "ov": result = result with { Overflow = value == "1" }; break;
+                case "or": if (double.TryParse(value, System.Globalization.NumberStyles.Float, culture, out double over) && over >= 0) result = result with { OverRange = over }; break;
+                case "ot": result = result with { OverTown = value == "1" }; break;
+                case "f": if (int.TryParse(value, out int mod) && mod is >= 0 and <= 3) result = result with { Mod = mod }; break;
+                case "wt": result = result with { Waits = WaitSet.Parse(value) }; break;
             }
         }
 
@@ -77,11 +83,17 @@ public sealed record SellerConfig(
     public string Serialize()
     {
         var culture = System.Globalization.CultureInfo.InvariantCulture;
-        if (Trader == 0 && !Nearest && !Nearby && Recheck == 8 && Trip == 2 && RecheckOn && TripOn && MaxTraders == 0 && MaxDistance == 0 && Town.Length == 0) return List;
+        if (Trader == 0 && !Nearest && !Nearby && Recheck == 8 && Trip == 2 && RecheckOn && TripOn && MaxTraders == 0 && MaxDistance == 0 && Town.Length == 0 && Waits is null && Mod == 0 && !Overflow && OverRange == TradeJobs.Overflow.DefaultRange && !OverTown) return List;
 
         return $"t={Trader};n={(Nearest ? 1 : 0)};u={(Nearby ? 1 : 0)};r={Recheck.ToString("0.##", culture)};m={Trip.ToString("0.##", culture)}"
-            + $";ro={(RecheckOn ? 1 : 0)};mo={(TripOn ? 1 : 0)};x={MaxTraders};d={MaxDistance.ToString("0.#", culture)};w={TownKey(Town)}|{List}";
+            + $";ro={(RecheckOn ? 1 : 0)};mo={(TripOn ? 1 : 0)};x={MaxTraders};d={MaxDistance.ToString("0.#", culture)};w={TownKey(Town)}"
+            + (Mod == 0 ? "" : $";f={Mod}") + (Overflow ? ";ov=1" : "") + (OverRange == TradeJobs.Overflow.DefaultRange ? "" : ";or=" + OverRange.ToString("0.#", culture)) + (OverTown ? ";ot=1" : "") + (Waits is null ? "" : ";wt=" + Waits.Format()) + $"|{List}";
     }
+
+    /// <summary>
+    /// The wait settings in force: the character's own, else the mod's settings'.
+    /// </summary>
+    public WaitSet Wait => Waits ?? WaitSet.From(SalesSettings.Current);
 
     /// <summary>
     /// The hours the recheck setting steps through.

@@ -12,8 +12,21 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Remove="TraderTweaks.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <None Include="meitou.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="TradeJobs.mod" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+
+  <!-- The mod's pictures (the storage window's drop-down mark): copied beside the DLL in Kenshi's mods folder, where context.Folder points. -->
+  <ItemGroup>
+    <ModIcon Include="icons\*.png" />
+  </ItemGroup>
+
+  <Target Name="DeployIcons" AfterTargets="DeployMod" Condition="Exists('$(KenshiModsDir)$(AssemblyName)')">
+    <Copy SourceFiles="@(ModIcon)" DestinationFolder="$(KenshiModsDir)$(AssemblyName)\icons" />
+  </Target>
 
 </Project>

@@ -36,6 +36,12 @@ public sealed class SalesSettings
     public bool WarnRisky { get; set; } = true;
 
     /// <summary>
+    /// Whether SET warns that a seller selling out of a Fiefdom town stock with no amount kept would empty the town's shelves (the pop-up's "Don't show this again" turns it off).
+    /// </summary>
+    [Setting("Town stock warning", Hint = "Show a warning when SET would have a seller sell everything from a Fiefdom town's stock (no amount to keep is set), emptying what the town's merchants sell.")]
+    public bool WarnTownStock { get; set; } = true;
+
+    /// <summary>
     /// Whether SELL ALL asks to be confirmed first (its pop-up has a "Don't show this again" tick that turns this off).
     /// </summary>
     [Setting("Sell all confirmation", Hint = "Ask for confirmation when SELL ALL is pressed in a seller's window.")]
@@ -44,7 +50,7 @@ public sealed class SalesSettings
     /// <summary>
     /// Whether a seller that sets out keeps selling from its storage until nothing sellable is left in it.
     /// </summary>
-    [Setting("Empty the storage once started", Hint = "A seller that sets out (the wait settings let it) keeps taking loads from that storage and selling them until nothing sellable is left, without waiting again. Off: the waits are asked before every trip.", SubGroup = "Seller")]
+    [Setting("Empty the storage once started", Hint = "A seller that sets out (the wait settings let it) keeps taking loads from that storage and selling them until nothing sellable is left, without waiting again. Off: the waits are asked before every trip.", SubGroup = "Seller", VisibleWhen = nameof(NeverShown))]
     public bool DrainStorage { get; set; }
 
     /// <summary>
@@ -280,7 +286,7 @@ public sealed class SalesSettings
     /// <summary>
     /// Whether buyers and sellers speak (speech bubbles).
     /// </summary>
-    [Setting("Buyers and sellers talk", Hint = "Off: they stay silent. On: they say what they are doing, at most once in the time below.", SubGroup = "Speech")]
+    [Setting("Buyers and sellers talk", Hint = "Off: they stay silent and post no messages at the top of the screen. On: they say what they are doing, at most once in the time below.", SubGroup = "Speech")]
     public bool Chatter { get; set; } = true;
 
     /// <summary>

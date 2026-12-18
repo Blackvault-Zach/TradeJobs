@@ -1,12 +1,12 @@
-namespace TradeJobs;
+﻿namespace TradeJobs;
 
 /// <summary>
 /// One wait setting as the seller and buyer windows' WAIT CONFIG view shows it: an on/off switch, its amount (null when it has none) with steps.
 /// </summary>
-public sealed record WaitRow(string Label, Func<SalesSettings, bool> On, Action<SalesSettings, bool> SetOn, Func<SalesSettings, string>? Value, Action<SalesSettings, int>? Step);
+public sealed record WaitRow(string Label, Func<WaitSet, bool> On, Func<WaitSet, bool, WaitSet> SetOn, Func<WaitSet, string>? Value, Func<WaitSet, int, WaitSet>? Step);
 
 /// <summary>
-/// The wait settings of sellers and buyers (the same ones the mod's Settings screen holds).
+/// The wait settings of sellers and buyers: each row reads and returns the <see cref="WaitSet"/> of the character whose window is open.
 /// </summary>
 public static class WaitRows
 {
@@ -34,10 +34,11 @@ public static class WaitRows
     /// </summary>
     public static readonly WaitRow[] Seller =
     [
-        new("Wait until the storage holds at least", s => s.MinItemsOn, (s, v) => s.MinItemsOn = v, s => s.MinItems + " items", (s, by) => s.MinItems = Next(ItemSteps, s.MinItems, by)),
-        new("Wait until a load is worth at least", s => s.MinValueOn, (s, v) => s.MinValueOn = v, s => s.MinValue + " cats", (s, by) => s.MinValue = Next(ValueSteps, s.MinValue, by)),
-        new("Wait until the storage has at most", s => s.NearlyFullOn, (s, v) => s.NearlyFullOn = v, s => s.NearlyFullSlots == 0 ? "Full" : s.NearlyFullSlots + " free", (s, by) => s.NearlyFullSlots = Next(SlotSteps, s.NearlyFullSlots, by)),
-        new("Wait until it can fill its inventory", s => s.FullLoadOn, (s, v) => s.FullLoadOn = v, null, null),
+        new("Wait until the storage holds at least", w => w.MinItemsOn, (w, v) => w with { MinItemsOn = v }, w => w.MinItems + " items", (w, by) => w with { MinItems = Next(ItemSteps, w.MinItems, by) }),
+        new("Wait until a load is worth at least", w => w.MinValueOn, (w, v) => w with { MinValueOn = v }, w => w.MinValue + " cats", (w, by) => w with { MinValue = Next(ValueSteps, w.MinValue, by) }),
+        new("Wait until the storage has at most", w => w.NearlyFullOn, (w, v) => w with { NearlyFullOn = v }, w => w.NearlyFullSlots == 0 ? "Full" : w.NearlyFullSlots + " free", (w, by) => w with { NearlyFullSlots = Next(SlotSteps, w.NearlyFullSlots, by) }),
+        new("Wait until it can fill its inventory", w => w.FullLoadOn, (w, v) => w with { FullLoadOn = v }, null, null),
+        new("Empty the storage once started", w => w.Drain, (w, v) => w with { Drain = v }, null, null),
     ];
 
     /// <summary>
@@ -45,7 +46,7 @@ public static class WaitRows
     /// </summary>
     public static readonly WaitRow[] Buyer =
     [
-        new("Wait until buyer can fill their inventory", s => s.BuyFillOn, (s, v) => s.BuyFillOn = v, null, null),
-        new("Wait until the storage has at least", s => s.BuySpaceOn, (s, v) => s.BuySpaceOn = v, s => s.BuySpace >= SalesSettings.EmptyStorage ? "Empty" : s.BuySpace + (s.BuySpace == 1 ? " item" : " items"), (s, by) => s.BuySpace = Next(SpaceSteps, s.BuySpace, by)),
+        new("Wait until buyer can fill their inventory", w => w.BuyFillOn, (w, v) => w with { BuyFillOn = v }, null, null),
+        new("Wait until the storage has at least", w => w.BuySpaceOn, (w, v) => w with { BuySpaceOn = v }, w => w.BuySpace >= SalesSettings.EmptyStorage ? "Empty" : w.BuySpace + (w.BuySpace == 1 ? " item" : " items"), (w, by) => w with { BuySpace = Next(SpaceSteps, w.BuySpace, by) }),
     ];
 }

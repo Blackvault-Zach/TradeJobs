@@ -50,6 +50,8 @@ public sealed class TradeJobsMod : IMod
         context.AddJobType(SellJob.Type, SellJob.Name);
         context.AddJobType(BuyJob.Type, BuyJob.Name);
         Codecs.Register(context);
+        FiefdomBridge.Bind();
+        Restocks.Apply(context);
 
         foreach (var b in context.Data.OfType(FcsRecordType.Building))
         {
@@ -78,6 +80,7 @@ public sealed class TradeJobsMod : IMod
 
         context.AddSystem("sales", _ =>
         {
+            TradeLog.Sink = context.Log;
             var system = new SalesSystem(context.Log);
             SalesSystem.Latest = system;
             return system;
