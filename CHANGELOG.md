@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.0.2
+What changed in each version of TradeJobs, newest first.
+
+## 0.0.2 (2026-12-19)
 
 ### Added
 - Overflow storage for buyers and sellers: when the storage is full (buyer) or empty (seller), nearby storages are used, with an optional distance limit and a same-town or outpost limit
@@ -32,3 +34,7 @@
 
 ### Fixed
 - Characters walking back and forth forever between traders that couldn't pay
+
+## 0.0.1 (2026-12-17)
+
+First release.
