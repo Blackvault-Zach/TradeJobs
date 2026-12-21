@@ -2,6 +2,11 @@
 
 What changed in each version of TradeJobs, newest first.
 
+## 0.0.3 (2026-12-21)
+
+### Fixed
+- The $ button was missing from the trader's item rows on Meitou 0.42 and later
+
 ## 0.0.2 (2026-12-19)
 
 ### Added

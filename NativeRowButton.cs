@@ -313,7 +313,7 @@ static class NativeRowButton
         {
             s_looked = true;
             s_button = canvas.GetType().GetMethod("ForgedButton", [typeof(ulong), typeof(UiRect), typeof(string), typeof(bool), typeof(bool), typeof(bool),
-                typeof(float), typeof(bool), typeof(string)]);
+                typeof(float), typeof(bool), typeof(string), typeof(bool)]);
         }
 
         if (s_button is null) return;
@@ -322,7 +322,7 @@ static class NativeRowButton
         float x = rowR.X + rowR.Width - miniW * (i > 0 ? 3f : 2f) - (i > 0 ? 8f : 5f) * s;
         var box = new UiRect(x, rowR.Y + (rowR.Height - miniH) * 0.5f, miniW, miniH);
         string tip = buyer ? "Buyer item: choose what this buyer buys and stores" : "Seller item: choose what this seller takes and sells";
-        if (s_button.Invoke(canvas, [Id(buyer ? 0x3B1u : 0x3B0u, i), box, "$", false, false, false, 10f, false, tip]) is true)
+        if (s_button.Invoke(canvas, [Id(buyer ? 0x3B1u : 0x3B0u, i), box, "$", false, false, false, 10f, false, tip, false]) is true)
         {
             if (buyer) BuyerUi.Current?.OpenFor(own);
             else SellerUi.Current?.OpenFor(own);

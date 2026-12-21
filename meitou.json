@@ -1,6 +1,6 @@
 {
   "id": "tradejobs",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "apiVersion": 9,
   "gameVersion": ">=0.31.0",
   "assemblies": [
