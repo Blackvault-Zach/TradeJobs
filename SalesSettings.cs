@@ -73,7 +73,7 @@ public sealed class SalesSettings
     static readonly string[] s_synced =
     [
         "ItemText", "BuyItemText", "NeverSell", "MinItemsOn", "MinItems", "MinValueOn", "MinValue", "NearlyFullOn", "NearlyFullSlots", "FullLoadOn", "BuyFillOn",
-        "BuySpaceOn", "BuySpace", "MaxWeapon", "MaxArmour", "MaxCrossbow", "MaxLimb", "MinWeapon", "MinArmour", "MinCrossbow", "MinLimb", "WarnSlowTrips", "AskFarTrader",
+        "BuySpaceOn", "BuySpace", "MaxWeapon", "MaxArmour", "MaxCrossbow", "MaxLimb", "MinWeapon", "MinArmour", "MinCrossbow", "MinLimb", "AskFarTrader",
         "AvoidDanger", "AvoidTowns", "BypassTowns", "Chatter", "ChatterGap", "DrainStorage", "SellCarried",
     ];
 
@@ -252,12 +252,6 @@ public sealed class SalesSettings
     /// </summary>
     [Setting("Show the trade stats panel", Hint = "A small panel above the clock card shows what the selected buyer or seller is doing, its travel time estimate and its totals. It can be folded with HIDE on the panel.", SubGroup = "Stats panel")]
     public bool ShowStats { get; set; } = true;
-
-    /// <summary>
-    /// Whether the player is told when a trip will probably run past the trip time limit.
-    /// </summary>
-    [Setting("Warn about trips that will probably be too long", Hint = "A message names the character when its estimated travel time is over its trip time limit. Off: no such message.", SubGroup = "Speech")]
-    public bool WarnSlowTrips { get; set; } = true;
 
     /// <summary>
     /// Whether a seller whose nearest trader is very far offers to walk to a much closer, unloaded, not hostile town first.

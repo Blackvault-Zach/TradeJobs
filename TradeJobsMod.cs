@@ -42,6 +42,11 @@ public sealed class TradeJobsMod : IMod
     public static IReadOnlyDictionary<string, string> ItemKinds { get; private set; } = new Dictionary<string, string>();
 
     /// <summary>
+    /// The records of each item name with their type, to tell which storages take it before any is bought.
+    /// </summary>
+    public static IReadOnlyDictionary<string, List<(string Id, FcsRecordType Type)>> ItemRecords { get; private set; } = new Dictionary<string, List<(string, FcsRecordType)>>();
+
+    /// <summary>
     /// Registers everything the mod runs.
     /// </summary>
     public void Initialize(ModContext context)
@@ -60,6 +65,7 @@ public sealed class TradeJobsMod : IMod
 
         var names = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
         var kinds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var records = new Dictionary<string, List<(string, FcsRecordType)>>(StringComparer.OrdinalIgnoreCase);
         foreach (var type in new[] { FcsRecordType.Item, FcsRecordType.Weapon, FcsRecordType.Armour, FcsRecordType.Crossbow, FcsRecordType.LimbReplacement })
         {
             foreach (var r in context.Data.OfType(type))
@@ -69,32 +75,39 @@ public sealed class TradeJobsMod : IMod
                 string name = r.Name.Trim();
                 names.Add(name);
                 kinds.TryAdd(name, type.ToString());
+                if (!records.TryGetValue(name, out var same)) records[name] = same = [];
+                same.Add((r.StringId, type));
             }
         }
 
         ItemNames = [.. names];
         ItemKinds = kinds;
+        ItemRecords = records;
         context.Log($"{ItemNames.Count} item names for the item search");
 
         if (Storages.Count == 0) context.Log("No storage building found: the seller job has no button.");
 
+        // every line of the jobs carries the player's own clock, so a line can be matched with when it was seen
+        void Timed(string text) => context.Log($"[{DateTime.Now:HH:mm:ss}] {text}");
         context.AddSystem("sales", _ =>
         {
-            TradeLog.Sink = context.Log;
-            var system = new SalesSystem(context.Log);
+            TradeLog.Sink = Timed;
+            var system = new SalesSystem(Timed);
             SalesSystem.Latest = system;
             return system;
         }, SystemAnchor.End);
         context.AddSystem("buys", _ =>
         {
-            var system = new BuySystem(context.Log);
+            var system = new BuySystem(Timed);
             BuySystem.Latest = system;
             return system;
         }, SystemAnchor.End);
         TradeViews.Bind(context);
         context.AddSystem("tradeview", _ => new TradeViewSource(), SystemAnchor.End);
         context.AddUi(new SellerUi(context));
-        context.AddUi(new BuyerUi(context));
+        var buyers = new BuyerUi(context);
+        context.AddUi(buyers);
+        context.AddFrame(buyers.PickFrame);
         NativeRowButton.Apply(context);
         context.Log(StuckMark.Available ? "ui: stuck reasons available" : "ui: this game has no stuck reasons for jobs");
         context.AddDebugCommand("TradeJobs: sellers", _ =>

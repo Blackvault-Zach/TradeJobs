@@ -286,6 +286,8 @@ sealed class TradeExtraCodec : ISnapshotExtraCodec<TradeExtra>
             writer.Write(e.Tag ?? "");
             writer.Write(e.Reason ?? "");
             writer.Write(e.Full ?? "");
+            writer.Write(e.At.Ticks);
+            writer.Write(e.Active);
         }
     }
 
@@ -296,8 +298,12 @@ sealed class TradeExtraCodec : ISnapshotExtraCodec<TradeExtra>
         var synced = ReadStrings(reader);
         int count = Count(reader);
         var log = new TradeLog.Entry[count];
-        long now = Environment.TickCount64;
-        for (int i = 0; i < count; i++) log[i] = new TradeLog.Entry(now, reader.ReadString(), reader.ReadString(), reader.ReadString(), reader.ReadString());
+        for (int i = 0; i < count; i++)
+        {
+            string who = reader.ReadString(), tag = reader.ReadString(), reason = reader.ReadString(), full = reader.ReadString();
+            log[i] = new TradeLog.Entry(new DateTime(Math.Clamp(reader.ReadInt64(), 0, DateTime.MaxValue.Ticks), DateTimeKind.Utc), who, tag, reason, full, reader.ReadBoolean());
+        }
+
         return new TradeExtra(sell, buy, log, synced);
     }
 

@@ -574,6 +574,8 @@ public sealed class SellerUi(ModContext context) : IUiExtension
         var machine = screen.Snapshot.Machines.FirstOrDefault(m => m.Site == site);
         if (machine is null || !TradeJobsMod.Storages.Contains(machine.Record)) return false;
 
+        // (a town's storage has no site of the player's: nothing can be stored there)
+        if (screen.Snapshot.Buildings.Any(b => b.Id == site)) BuyerUi.StorageWindow(site);
         if (_stoSite != site) _assignOpen = false;
         _stoSite = site;
         _stoWho = screen.Snapshot.Characters.Where(c => c.IsPlayer && c.Selected).Select(c => c.Id).ToList();
@@ -1288,11 +1290,17 @@ public sealed class SellerUi(ModContext context) : IUiExtension
     /// </summary>
     UiNode WarnPanel()
     {
-        const float lineHeight = 30, buttonHeight = 36, top0 = 78;
+        const float buttonHeight = 36, top0 = 78, room = Width - Margin * 2 - 40;
+        // every sentence goes on as many lines as it needs, so none leaves the window at any screen or text size
+        float lineHeight = MathF.Max(26, Fit.LineHeight(1.15f) + 2);
         var lines = _warn ?? [];
+        var wrapped = lines.Select(l => Fit.Wrap(l, room, 1.15f)).ToList();
         // the no-trader notice is not a risk the Warnings setting covers, so it has no "Don't show this again"
         bool noTraderOnly = lines.Count > 0 && lines.All(l => l.StartsWith("? ", StringComparison.Ordinal));
-        float height = top0 + lineHeight * (lines.Count + 2) + 16 + (noTraderOnly ? 0 : 36) + buttonHeight + Margin;
+        bool stockOnly = lines.Count > 0 && lines.All(l => l.StartsWith("~ ", StringComparison.Ordinal));
+        var head = Fit.Wrap(noTraderOnly ? "THIS JOB WILL NOT TRADE ANYTHING." : stockOnly ? "THE TOWN'S SHELVES COULD BE EMPTIED." : "YOUR CHARACTER COULD RUN OFF AND BE KILLED.", room, 1.1f);
+        float listTop = top0 + lineHeight * head.Count + 8, tickTop = listTop + wrapped.Sum(w => w.Count * lineHeight + 8) + 12;
+        float height = tickTop + (noTraderOnly ? 0 : 36) + buttonHeight + Margin;
         var panel = Shell("seller-panel", Fit.P(Width, height, Left: new UiLength(-Width / 2, 0.5f), Top: new UiLength(-height / 2, 0.5f)));
         // a red band behind the title and a red edge round the window: this is a danger, not a hint
         panel.Children.Add(new UiNode("seller-warn-band", UiNodeKind.Panel) { Placement = Fit.P(new UiLength(-2, 1), 45, Left: 1, Top: 1), Style = _dangerBand, Pickable = false });
@@ -1300,25 +1308,28 @@ public sealed class SellerUi(ModContext context) : IUiExtension
         panel.Children.Add(new UiNode("seller-warn-edge-b", UiNodeKind.Panel) { Placement = Fit.P(UiLength.Fill, 2, Left: 0, Top: new UiLength(-2, 1)), Style = _dangerEdge, Pickable = false });
         panel.Children.Add(new UiNode("seller-warn-edge-l", UiNodeKind.Panel) { Placement = Fit.P(2, UiLength.Fill, Left: 0, Top: 0), Style = _dangerEdge, Pickable = false });
         panel.Children.Add(new UiNode("seller-warn-edge-r", UiNodeKind.Panel) { Placement = Fit.P(2, UiLength.Fill, Left: new UiLength(-2, 1), Top: 0), Style = _dangerEdge, Pickable = false });
-        bool stockOnly = lines.Count > 0 && lines.All(l => l.StartsWith("~ ", StringComparison.Ordinal));
         AddTitle(panel, noTraderOnly ? "WARNING: NO TRADER" : stockOnly ? "WARNING: TOWN STOCK" : "DANGER: RISKY SETTINGS");
         panel.Children.Add(new UiNode("seller-warn-head", UiNodeKind.Label)
         {
-            Placement = Fit.P(Width - Margin * 2, lineHeight, Left: Margin, Top: top0),
+            Placement = Fit.P(Width - Margin * 2, lineHeight * head.Count, Left: Margin, Top: top0),
             Style = _danger,
-            Text = noTraderOnly ? "THIS JOB WILL NOT TRADE ANYTHING." : stockOnly ? "THE TOWN'S SHELVES COULD BE EMPTIED." : "YOUR CHARACTER COULD RUN OFF AND BE KILLED.",
+            Text = string.Join("\n", head),
         });
-        for (int i = 0; i < lines.Count; i++)
+        float lineTop = listTop;
+        for (int i = 0; i < wrapped.Count; i++)
+        {
+            float tall = wrapped[i].Count * lineHeight;
             panel.Children.Add(new UiNode("seller-warn-" + i, UiNodeKind.Label)
             {
-                Placement = Fit.P(Width - Margin * 2 - 16, lineHeight, Left: Margin + 16, Top: top0 + lineHeight * (i + 1) + 4),
+                Placement = Fit.P(Width - Margin * 2 - 16, tall + 4, Left: Margin + 16, Top: lineTop),
                 Style = _field,
                 TextColour = new Vector4(0.95f, 0.45f, 0.35f, 1),
-                Text = "  " + lines[i],
+                Text = string.Join("\n", wrapped[i].Select(l => "  " + l)),
                 Pickable = false,
             });
+            lineTop += tall + 8;
+        }
 
-        float tickTop = top0 + lineHeight * (lines.Count + 2) + 16;
         if (!noTraderOnly)
         {
             panel.Children.Add(Rim("seller-warn-rim", 28, 28, Margin, tickTop, _input));
@@ -2088,7 +2099,7 @@ public sealed class SellerUi(ModContext context) : IUiExtension
         int colon = text.IndexOf(": ", StringComparison.Ordinal);
         string head = colon >= 0 ? text[..(colon + 1)] : text, tail = colon >= 0 ? text[(colon + 2)..] : "";
         const float charWidth = 10, brandSpace = 180;
-        float headWidth = colon >= 0 ? head.Length * charWidth + 8 : Width - Margin * 2 - brandSpace;
+        float headWidth = colon >= 0 ? MathF.Max(head.Length * charWidth, Fit.TextWidth(System.Globalization.CultureInfo.InvariantCulture.TextInfo.ToTitleCase(head.ToLowerInvariant()), 1.3f)) + 8 : Width - Margin * 2 - brandSpace;
         panel.Children.Add(new UiNode("seller-title", UiNodeKind.Label)
         {
             Placement = Fit.P(headWidth, 30, Left: Margin, Top: 12),

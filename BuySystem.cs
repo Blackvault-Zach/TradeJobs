@@ -137,6 +137,13 @@ public sealed class BuyErrand(int job, string site)
     public double StuckSince { get; set; } = double.NaN;
 
     /// <summary>
+    /// How many travel time estimates in a row were over the trip time limit, and the last such estimate in game hours.
+    /// </summary>
+    public int Slow { get; set; }
+
+    public double Need { get; set; }
+
+    /// <summary>
     /// The game hour the trader is next checked to still be there, open and stocked (not every tick).
     /// </summary>
     public double NextCheck { get; set; }
@@ -182,11 +189,6 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
     /// What each character has spent or made and moved so far (kept until the game is closed).
     /// </summary>
     readonly Dictionary<CharacterId, (long Cats, long Items)> _totals = [];
-
-    /// <summary>
-    /// Trips already warned about as probably too slow (the character and the settings and stop it was on).
-    /// </summary>
-    readonly HashSet<(CharacterId, string)> _warned = [];
 
     /// <summary>
     /// The last position, game hour and walking pace (units per game hour) seen for each character, for the travel time estimate.
@@ -518,6 +520,7 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
             if (table.Cold(slot) is not { IsPlayer: true, Jobs: { Count: > 0 } jobs } cold || cold.LastingId.IsNone || !table.Next[slot].Alive) continue;
             if (!jobs.Any(j => j.Type == BuyJob.Type)) continue;
 
+            Load.Bought.Settle(world, slot);
             var who = table.IdOf(slot);
             var pos = table.Next[slot].Position;
             bool walking = table.Next[slot].Task == (byte)CharacterTask.GoTo;
@@ -552,18 +555,10 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
                     _pace[who] = (pos, hours, pace);
                     eta = far <= (e.Door ? SalesSystem.DoorReach : TraderReach) ? "Arrived" : walking && pace > 1 ? TradeStats.Both(far / pace) : "-";
                     etaHours = far > (e.Door ? SalesSystem.DoorReach : TraderReach) && walking && pace > 1 ? far / pace : -1;
-                    if (far > TraderReach && !e.Door && walking && pace > 1 && !e.Home && double.IsFinite(e.LegUntil) && SalesSettings.Current.WarnSlowTrips)
-                    {
-                        double need = far / pace;
-                        string leg = !e.Fetched ? "trader " + e.Trader : "storage";
-                        string warnKey = ConfigOf(world, who).Serialize() + "|" + leg;
-                        if (need > e.LegUntil - hours && _warned.Add((who, warnKey)))
-                        {
-                            string place = !e.Fetched ? table.NameOf(e.Trader) : "the storage";
-                            world.Post($"{table.NameOf(who)}: the trip to {place} will probably take about {TradeStats.Span(need)}, longer than the {ConfigOf(world, who).Trip:0.##}h trip time limit. It will probably fail: raise the limit or choose a closer trader. (This message can be switched off in the mod's Settings.)");
-                            log($"buyer {who.Slot}: estimated trip {TradeStats.Span(need)} is over the trip limit");
-                        }
-                    }
+                    // a trip to a trader that will run over the time limit is broken off by the errand's next step (a few estimates in a row, not one)
+                    bool tooLong = !e.Fetched && far > TraderReach && !e.Door && walking && pace > 1 && !e.Home && double.IsFinite(e.LegUntil) && far / pace > e.LegUntil - hours;
+                    e.Slow = tooLong ? e.Slow + 1 : 0;
+                    if (tooLong) e.Need = far / pace;
                 }
             }
             else
@@ -679,6 +674,8 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
         }
     }
 
+    bool _unmarked;
+
     /// <summary>
     /// The serial step: each errand whose character left its row is dropped; an arrived one works; finished work moves on.
     /// </summary>
@@ -688,6 +685,12 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
         foreach (var (who, text) in _say) Chatter.Say(world, who, text);
         _say.Clear();
         if (world.Tick % StepEveryTicks != 0) return;
+        if (!_unmarked)
+        {
+            _unmarked = true;
+            if (Load.Unmark(world) is > 0 and var cleared) log($"took old marks off {cleared} item stacks, so they stack again");
+        }
+
         RefreshInspected(world);
         if (world.Tick % 60 == 0)
         {
@@ -751,7 +754,7 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
             _waiting.Remove(who);
         }
 
-        var missing = Missing(world, slot, site);
+        var missing = Missing(world, slot, site, k);
         if (missing is not null && missing.Value.Item is "trader stock" or "traders to buy from")
             _waiting[who] = (world.GameHours + SalesSystem.SlowLook, missing.Value);
         else if (missing is not null && missing.Value.Item is not null)
@@ -793,7 +796,10 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
         if (JobAt(world, slot, k) is not { Site: { } site } || world.Characters.Cold(slot)?.Inventory is null) return;
 
         string text = Pick(world, slot, site);
-        var errand = new BuyErrand(k, Spill(world, slot, DestinationOf(world, text, site))) { Text = text, Fetched = Carrying(world, slot), Base = world.Characters.Next[slot].Position };
+        string? next = Carrying(world, slot, k) ? NextPlace(world, slot, k, out _) : null;
+        bool carrying = next is not null;
+        string place = next ?? Spill(world, slot, DestinationOf(world, text, site));
+        var errand = new BuyErrand(k, place) { Text = text, Fetched = carrying, Base = world.Characters.Next[slot].Position };
         if (!errand.Fetched && !PickTrader(world, slot, errand) && !EnterDoor(world, slot, errand)) return;
 
         if (!errand.Fetched && !errand.Door && StopPoint(world, errand) is { } first) errand.Long = ConfigOf(world, who).KeepGoing && Flat(world.Characters.Next[slot].Position, first) > LongTrip;
@@ -913,6 +919,30 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
             bool walking = hot.Task == (byte)CharacterTask.GoTo;
             if (walking || Flat(hot.Position, point) > reach)
             {
+                // too far away: the estimate stays over the trip time limit, so the trip ends now and this trader counts as not available
+                if (errand.Slow >= Reach.Samples && !errand.Fetched && !errand.Home && !errand.Retreat)
+                {
+                    var distant = errand.Trader;
+                    string place = world.Characters.NameOf(distant);
+                    float away = Flat(hot.Position, point);
+                    double limit = ConfigOf(world, who).Trip;
+                    Reach.Bar(world, who, distant, limit, away);
+                    TradeLog.Add(world.Characters.NameOf(who), "Buyer", "STOPPED", $"{place} is not available: too far away, it would take too long (about {TradeStats.Span(errand.Need)}, the limit is {limit:0.##} h)");
+                    log($"buyer {who.Slot} breaks off: {place} is too far away, {TradeStats.Span(errand.Need)} for a limit of {limit:0.##} h");
+                    errand.Slow = 0;
+                    if (PickTrader(world, slot, errand) && errand.Trader != distant)
+                    {
+                        errand.Leg = -1;
+                        Walk(world, slot, errand);
+                        return;
+                    }
+
+                    // hardly under way: just stop; well out already: back to the storage, not left standing in the wild
+                    if (Flat(hot.Position, errand.Base) < away * 0.25f) Finish(world, slot, who, 0);
+                    else GoHome(world, slot, who, errand, 0);
+                    return;
+                }
+
                 // a stop that cannot be pathed to (the game logs "no path found" and drops the move): standing still for a while gives it up
                 if (double.IsNaN(errand.StuckSince) || Flat(hot.Position, errand.StuckAt) > 10)
                 {
@@ -1033,10 +1063,22 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
         errand.WorkUntil = double.NaN;
         if (!errand.Fetched)
         {
-            Buy(world, slot, errand.Trader, errand.Text, errand.Site);
+            bool got = Buy(world, slot, errand.Trader, errand.Text, errand.Site) > 0;
             Holds.Release(world, errand.Trader, who);
-            if (Carrying(world, slot))
+            string? to = NextPlace(world, slot, errand.Job, out _);
+            if (got && to is null)
             {
+                // all of it is for a job above this one: it stays in the pack for that job
+                _tries.Remove((who, errand.Trader));
+                s_nothing.Remove((who, errand.Trader));
+                _fruitless.Remove(who);
+                Finish(world, slot, who, 0);
+                return;
+            }
+
+            if (to is not null)
+            {
+                errand.Site = to;
                 _tries.Remove((who, errand.Trader));
                 s_nothing.Remove((who, errand.Trader));
                 _fruitless.Remove(who);
@@ -1063,8 +1105,9 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
             return;
         }
 
-        int put = Deposit(world, slot, errand.Site);
-        if (Carrying(world, slot) && ConfigOf(world, who).Overflow)
+        int put = Deposit(world, slot, errand.Job, errand.Site);
+        bool rest = Cargo(world, slot, errand.Job).Any(c => PlaceFor(world, slot, errand.Job, c.Item) == errand.Site && Takes(world, errand.Site, c.Item));
+        if (rest && ConfigOf(world, who).Overflow)
         {
             // what did not fit goes to the next storage in reach: this one is marked full until it is looked at again
             _full[errand.Site] = world.GameHours + EmptyCheck;
@@ -1078,7 +1121,7 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
             }
         }
 
-        if (Carrying(world, slot) && put == 0)
+        if (rest && put == 0)
         {
             _full[errand.Site] = world.GameHours + EmptyCheck;
             if (_told.Add(errand.Site))
@@ -1111,7 +1154,8 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
         var chosen = world.LastingIds.Find(new LastingId(config.Trader));
         if (chosen.IsNone || !table.TryResolveNext(chosen, out int t)) return null;
 
-        return DoorOk(world, t, slot, site) ? chosen : null;
+        // no walk to wait at a door that cannot be reached inside the time limit either
+        return DoorOk(world, t, slot, site) && !Late(world, me, t, table.Next[slot].Position, config) ? chosen : null;
     }
 
     /// <summary>
@@ -1261,37 +1305,68 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
     /// <summary>
     /// Puts every unit the buyer bought and carries into the storage, as far as it has room.
     /// </summary>
-    int Deposit(World world, int slot, string site)
+    int Deposit(World world, int slot, int k, string site)
     {
-        if (world.Machines.Find(site)?.Storage is not { } grid || world.Characters.Cold(slot)?.Inventory is not { } carried) return 0;
+        if (world.Machines.Find(site)?.Storage is not { } grid || world.Characters.Cold(slot)?.Inventory is null) return 0;
+
+        // marks of earlier versions keep the storage's stacks apart from new goods
+        foreach (var item in grid.Items) Load.Clean(item);
 
         // the units may lie in the worn bag, so each is moved from the inventory that holds it
-        int moved = 0;
-        // The mark is taken off first: units stack only with units whose tags are the same, so a marked unit could not join the storage's
-        // stack of the same goods (a storage with one big cell is then "full"). What does not go in is marked again.
-        foreach (var (owner, item) in Held(carried).Where(h => h.Item.TagOf(TradeJobsMod.BuyId) == Taken).ToList())
+        var who = world.Characters.IdOf(slot);
+        int moved = 0, left = 0;
+        string? refused = null;
+        foreach (var (owner, item, units) in Cargo(world, slot, k).Where(c => PlaceFor(world, slot, k, c.Item) == site && Takes(world, site, c.Item)))
         {
-            int before = item.Quantity;
-            item.SetTag(TradeJobsMod.BuyId, "");
-            int got = InventoryCommands.MoveUnits(owner, item, before, grid);
+            int got = InventoryCommands.MoveUnits(owner, item, units, grid);
+            Load.Bought.Add(world, who, item, -got);
             moved += got;
-            if (got < before && owner.Items.Contains(item)) item.SetTag(TradeJobsMod.BuyId, Taken);
+            left += units - got;
+            if (got < units) refused ??= item.ShownName();
         }
 
-        // what went into the storage is no longer marked
-        foreach (var put in grid.Items.Where(i => i.TagOf(TradeJobsMod.BuyId).Length > 0)) put.SetTag(TradeJobsMod.BuyId, "");
-
         if (moved > 0) world.Machines.Touch();
-
-        foreach (var (_, left) in Held(carried).Where(h => h.Item.TagOf(TradeJobsMod.BuyId) == Taken))
-            log($"buyer {world.Characters.IdOf(slot).Slot}: storage {site} did not take {left.Quantity} x {left.Record} (section {left.Section}, stack limit {grid.LimitOf(left)}, {grid.Items.Count} stacks in it)");
-
+        if (left > 0)
+            log($"buyer {who.Slot}: storage {site} had no room for {left} units ({refused}); it holds {string.Join(", ", grid.Items.Take(6).Select(i => $"{i.Quantity} {i.ShownName()}{(i.StolenFrom >= 0 ? " (stolen, stacks apart)" : "")}"))}");
         return moved;
     }
 
     /// <summary>
+    /// Whether the storage takes such an item: a resource storage takes only its own kind.
+    /// </summary>
+    static bool Takes(World world, string site, ItemInstance item) =>
+        world.Machines.Find(site) is { Storage: not null } machine && machine.Data.TakesByHand(item.Record, item.Type);
+
+    /// <summary>
+    /// The storage a carried item goes to: the one of the list entry that covers it, else the job's (or the overflow storage of that one).
+    /// </summary>
+    string PlaceFor(World world, int slot, int k, ItemInstance item)
+    {
+        string entry = Entries(ItemOf(world, world.Characters.IdOf(slot))).FirstOrDefault(e => Matches(item, e)) ?? "";
+        return Spill(world, slot, DestinationOf(world, entry, JobAt(world, slot, k)?.Site ?? ""));
+    }
+
+    /// <summary>
+    /// Where the buyer takes its carried goods next; null, with <paramref name="why"/>, when no storage takes any of them now.
+    /// </summary>
+    string? NextPlace(World world, int slot, int k, out string why)
+    {
+        why = "the storage is full";
+        foreach (var (_, item, _) in Cargo(world, slot, k))
+        {
+            string place = PlaceFor(world, slot, k, item);
+            if (!Takes(world, place, item)) why = WrongStorage(item.ShownName());
+            else if (!IsFull(world, place)) return place;
+        }
+
+        return null;
+    }
+
+    static string WrongStorage(string goods) => $"the storage does not take {goods}: pick one that does with ... beside it in the buyer's list";
+
+    /// <summary>
     /// Buys every matching item the trader stocks at the market's unit price, as far as the player's money, the buyer's room and the entry's
-    /// stock level go; the units bought. The units are marked, so only they are put into the storage.
+    /// stock level go; the units bought. They are counted (see <see cref="Load"/>), so only as many are put into the storage.
     /// </summary>
     int Buy(World world, int slot, CharacterId trader, string text, string site)
     {
@@ -1307,7 +1382,7 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
         int room = int.MaxValue;
         if (entry.Keep > 0 && world.Machines.Find(site)?.Storage is { } grid)
         {
-            int held = grid.Items.Where(i => Matches(i, text)).Sum(i => i.Quantity) + carried.All().Where(i => FromStorage(i, text)).Sum(i => i.Quantity);
+            int held = grid.Items.Where(i => Matches(i, text)).Sum(i => i.Quantity) + Load.Bought.Of(world, slot).Where(c => Matches(c.Item, text)).Sum(c => c.Units);
             room = Math.Max(0, entry.Keep - held);
         }
 
@@ -1315,7 +1390,7 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
         int count = 0;
         foreach (var box in StockOf(world, shop).ToList())
         {
-            foreach (var item in box.Items.Where(i => Matches(i, text) && entry.AllowsAtLeast(i)).ToList())
+            foreach (var item in box.Items.Where(i => Matches(i, text) && entry.AllowsAtLeast(i) && Takes(world, site, i)).ToList())
             {
                 if (room <= 0) break;
 
@@ -1325,10 +1400,11 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
                 int units = (int)Math.Min(Math.Min(item.Quantity, room), Merchants.MoneyOf(world, buyer) / unit);
                 if (units <= 0) continue;
 
-                item.SetTag(TradeJobsMod.BuyId, Taken);
+                Load.Clean(item);
                 int moved = InventoryCommands.MoveUnits(box, item, units, carried);
                 if (moved <= 0) continue;
 
+                Load.Bought.Add(world, table.IdOf(slot), item, moved);
                 long price = (long)unit * moved;
                 Merchants.AddMoney(world, buyer, -price);
                 squad.Money += price;
@@ -1337,9 +1413,6 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
                 count += moved;
                 room -= moved;
             }
-
-            // what stayed in the stock is not marked (the mark goes with the units that moved)
-            foreach (var left in box.Items.Where(i => i.TagOf(TradeJobsMod.BuyId).Length > 0)) left.SetTag(TradeJobsMod.BuyId, "");
         }
 
         var who = table.IdOf(slot);
@@ -1368,24 +1441,18 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
     }
 
     /// <summary>
-    /// Every item of an inventory and of the bags in it, each with the inventory that holds it.
+    /// The goods the buyer carries and is to put away (see <see cref="Load.PutAway"/>).
     /// </summary>
-    static IEnumerable<(Inventory Owner, ItemInstance Item)> Held(Inventory root)
+    static List<(Inventory Owner, ItemInstance Item, int Units)> Cargo(World world, int slot, int k)
     {
-        foreach (var item in root.Items.ToList())
-        {
-            yield return (root, item);
-            if (item.Contents is not { } bag) continue;
-
-            foreach (var inner in Held(bag)) yield return inner;
-        }
+        var entries = Entries(ItemOf(world, world.Characters.IdOf(slot)));
+        return Load.PutAway(world, slot, k, item => entries.Any(e => Matches(item, e)));
     }
 
     /// <summary>
-    /// Whether the buyer carries units it bought and has not put away.
+    /// Whether the buyer carries goods it is to put away.
     /// </summary>
-    static bool Carrying(World world, int slot) =>
-        world.Characters.Cold(slot)?.Inventory?.All().Any(i => i.TagOf(TradeJobsMod.BuyId) == Taken) ?? false;
+    static bool Carrying(World world, int slot, int k) => Cargo(world, slot, k).Count > 0;
 
     /// <summary>
     /// Ends an errand: the buyer stands, waits <paramref name="cooldown"/> game hours, and the chooser picks its next job (this one again when
@@ -1434,7 +1501,7 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
     /// </summary>
     void Fail(World world, CharacterId who, double limit, string trip)
     {
-        string text = $"{trip} takes longer than the {limit:0.##}h trip time limit, so this will probably fail again. Raise the time limit, choose a closer trader or turn the limit off. Trying again in {SalesSystem.FaultRetry:0} h.";
+        string text = $"{trip} is not available: too far away, it took longer than the {limit:0.##} h trip time limit. Choose a closer trader, or raise or turn off the limit. Trying again in {SalesSystem.FaultRetry:0} h.";
         _fault[who] = (ConfigOf(world, who).Serialize(), text, world.GameHours + SalesSystem.FaultRetry);
         Notice.Post(world, $"{world.Characters.NameOf(who)} (buyer): {text}");
         log($"buyer {who.Slot} stopped: {text}");
@@ -1544,7 +1611,7 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
     /// <summary>
     /// Why a buyer at a storage cannot run now (no goods, no trader, an empty setting); null when it can.
     /// </summary>
-    Block? Missing(World world, int slot, string site)
+    Block? Missing(World world, int slot, string site, int k)
     {
         var who = world.Characters.IdOf(slot);
         string list = ItemOf(world, who);
@@ -1553,8 +1620,9 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
 
         var machine = world.Machines.Find(site);
         if (machine?.Storage is null) return new(machine is null ? $"storage {site} not found" : "that building has no storage grid", null);
-        if (_full.TryGetValue(site, out double until) && world.GameHours < until && OverflowOf(world, slot, site) is null) return new("the storage is full", "storage space");
-        if (Carrying(world, slot)) return null;
+        // goods that no storage takes now stay in the pack and do not stop the rest of the list from being bought
+        string stuck = "";
+        if (Carrying(world, slot, k) && NextPlace(world, slot, k, out stuck) is not null) return null;
 
         var waits = ConfigOf(world, who).Wait;
         if (waits.BuySpaceOn)
@@ -1573,14 +1641,13 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
         if (waits.BuyFillOn && Pick(world, slot, site) is { Length: > 0 } pick && ChooseTrader(world, slot, pick, out _) is { } trader && Underfilled(world, slot, trader, pick) is { } gap) return gap;
 
         string why = "";
-        bool any = false;
-        foreach (string entry in Wanted(world, slot, site))
+        var wanted = Wanted(world, slot, site, out var ruledOut);
+        foreach (string entry in wanted)
         {
-            any = true;
             if (ChooseTrader(world, slot, entry, out why) is not null) return null;
         }
 
-        if (!any) return new("the storage holds enough of everything on the list", null);
+        if (wanted.Count == 0) return stuck.Length > 0 ? new(stuck, "storage space") : ruledOut ?? new("the storage holds enough of everything on the list", null);
         if (DoorTrader(world, slot, site) is not null) return null;
 
         return new(why, ConfigOf(world, who).Trader == 0 ? "traders to buy from" : "trader stock");
@@ -1676,18 +1743,27 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
     string Spill(World world, int slot, string site) => IsFull(world, site) && OverflowOf(world, slot, site) is { } other ? other : site;
 
     /// <summary>
-    /// The entries of the buyer's list that the storage does not yet hold enough of (an entry with no stock level is always wanted).
+    /// The entries of the buyer's list to buy now: not those the storage holds enough of (an entry with no stock level is always wanted), nor those
+    /// their storage does not take or has no room for. With none left, <paramref name="why"/> says what ruled the last one out (empty: the storage holds enough).
     /// </summary>
-    IEnumerable<string> Wanted(World world, int slot, string site)
+    List<string> Wanted(World world, int slot, string site, out Block? why)
     {
+        why = null;
+        var list = new List<string>();
         foreach (string text in Entries(ItemOf(world, world.Characters.IdOf(slot))))
         {
             var entry = SellEntry.Cached(text);
-            var grid = world.Machines.Find(DestinationOf(world, text, site))?.Storage;
-            if (entry.Keep > 0 && grid is not null && grid.Items.Where(i => Matches(i, text)).Sum(i => i.Quantity) >= entry.Keep) continue;
+            string place = DestinationOf(world, text, site);
+            var machine = world.Machines.Find(place);
+            if (entry.Keep > 0 && machine?.Storage is { } grid && grid.Items.Where(i => Matches(i, text)).Sum(i => i.Quantity) >= entry.Keep) continue;
 
-            yield return text;
+            if (machine is not null && !entry.IsType && TradeJobsMod.ItemRecords.TryGetValue(entry.Text, out var records) && !records.Any(r => machine.Data.TakesByHand(r.Id, r.Type)))
+                why = new(WrongStorage(entry.Label), null);
+            else if (IsFull(world, place) && OverflowOf(world, slot, place) is null) why = new("the storage is full", "storage space");
+            else list.Add(text);
         }
+
+        return list;
     }
 
     /// <summary>
@@ -1716,7 +1792,7 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
                 if (jobs[k].Type != BuyJob.Type || jobs[k].Site is not { } site) continue;
 
                 var who = table.IdOf(slot);
-                lines.Add($"buyer {slot} item \"{ItemOf(world, who)}\" at {site}: {Missing(world, slot, site)?.Text ?? "can run"}; errand {(_errands.ContainsKey(who) ? "yes" : "no")}");
+                lines.Add($"buyer {slot} item \"{ItemOf(world, who)}\" at {site}: {Missing(world, slot, site, k)?.Text ?? "can run"}; errand {(_errands.ContainsKey(who) ? "yes" : "no")}");
             }
         }
 
@@ -1829,7 +1905,8 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
             // the chosen trader is looked at once per recheck interval after he was found broke; in between the nearest trader is used
             if (!_skip.TryGetValue((me, text), out double until) || world.GameHours >= until)
             {
-                if (Pays(world, t, text, slot) && !(_unreach.TryGetValue((me, chosen), out double barred) && world.GameHours < barred))
+                if (Pays(world, t, text, slot) && !(_unreach.TryGetValue((me, chosen), out double barred) && world.GameHours < barred)
+                    && !Late(world, me, t, from, config))
                 {
                     _skip.Remove((me, text));
                     return chosen;
@@ -1849,8 +1926,9 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
         bool caravan = !chosen.IsNone && world.Characters.TryResolveNext(chosen, out int caravanSlot) && SalesSystem.Wanders(world, caravanSlot);
         string? unsafeWhy = !chosen.IsNone && world.Characters.TryResolveNext(chosen, out int unsafeSlot) ? Danger.Reason(world, unsafeSlot, slot) : null;
         bool gone = chosen.IsNone || !world.Characters.TryResolveNext(chosen, out _);
+        bool late = !gone && !shut && world.Characters.TryResolveNext(chosen, out int lateSlot) && Late(world, me, lateSlot, from, config);
         bool dead = !gone && world.Characters.TryResolveNext(chosen, out int deadSlot) && !world.Characters.Next[deadSlot].Alive;
-        why = $"{(chosen.IsNone ? "its trader" : world.Characters.NameOf(chosen))} {(dead ? "is dead, choose another trader" : gone ? "is not loaded or no longer exists, so this waits until he is" : caravan ? "is a wandering caravan, not in any town: it never stands still to be bought from" : unsafeWhy is not null ? "is unsafe: " + unsafeWhy : shut ? "is closed" : "has nothing of it to sell")}" + (config.Nearest ? " and no other open trader stocks it" : " (to try another trader meanwhile, switch on \"Chosen trader closed or lacks it: use nearest that has it\" in the $ configuration)") + (world.Characters.TryResolveNext(me, out int meSkip) && Danger.Summary(meSkip) is { } skippedNear ? $" ({skippedNear})" : "");
+        why = $"{(chosen.IsNone ? "its trader" : world.Characters.NameOf(chosen))} {(dead ? "is dead, choose another trader" : gone ? "is not loaded or no longer exists, so this waits until he is" : caravan ? "is a wandering caravan, not in any town: it never stands still to be bought from" : unsafeWhy is not null ? "is unsafe: " + unsafeWhy : shut ? "is closed" : late ? "is too far away, it would take too long" : "has nothing of it to sell")}" + (config.Nearest ? " and no other open trader stocks it" : " (to try another trader meanwhile, switch on \"Chosen trader closed or lacks it: use nearest that has it\" in the $ configuration)") + (world.Characters.TryResolveNext(me, out int meSkip) && Danger.Summary(meSkip) is { } skippedNear ? $" ({skippedNear})" : "");
         return null;
     }
 
@@ -1899,7 +1977,7 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
         if (!table.TryResolveNext(me, out int meSlot)) meSlot = -1;
         var dialogue = SalesSystem.DialogueOf(world);
         var entry = SellEntry.Cached(text);
-        int total = 0, closed = 0, lacks = 0, wander = 0, unsafeCount = 0, far = 0, other = 0, away = 0;
+        int total = 0, closed = 0, lacks = 0, wander = 0, unsafeCount = 0, far = 0, other = 0, away = 0, slow = 0;
         string? sample = null;
         for (int slot = 0; slot < table.HighWater; slot++)
         {
@@ -1922,6 +2000,7 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
             else if (_unreach.TryGetValue((me, table.IdOf(slot)), out double until) && world.GameHours < until) away++;
             else if (config.MaxDistance > 0 && Flat(table.Next[slot].Position, from) > config.MaxDistance) far++;
             else if (town.Length > 0 && Merchants.TownOf(world, slot).Id != town) other++;
+            else if (Late(world, me, slot, from, config)) slow++;
         }
 
         if (total == 0) return "no shopkeeper is loaded around, so this will not continue until one is (only shopkeepers in the loaded area can be seen)";
@@ -1932,9 +2011,10 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
         if (wander > 0) parts.Add($"{wander} caravans");
         if (unsafeCount > 0) parts.Add($"{unsafeCount} unsafe");
         if (away > 0) parts.Add($"{away} unreachable or walked off");
-        if (far > 0) parts.Add($"{far} too far");
+        if (slow > 0) parts.Add($"{slow} too far away (would take too long)");
+        if (far > 0) parts.Add($"{far} over the distance limit");
         if (other > 0) parts.Add($"{other} in another town");
-        return $"no trader to buy \"{entry.Label}\" from: {(parts.Count > 0 ? string.Join(", ", parts) : "none usable")}" + (sample is not null ? $". Unsafe: {sample}" : "");
+        return $"no trader available for \"{entry.Label}\": {(parts.Count > 0 ? string.Join(", ", parts) : "none usable")}" + (sample is not null ? $". Unsafe: {sample}" : "");
     }
 
     /// <summary>
@@ -1947,6 +2027,12 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
         BuyerConfig.ChosenTown => TownOf(world, chosen ?? buyer).Id,
         var own => own,
     };
+
+    /// <summary>
+    /// Whether the trader at <paramref name="slot"/> is too far away to reach inside the buyer's trip time limit.
+    /// </summary>
+    static bool Late(World world, CharacterId me, int slot, Vector3 from, BuyerConfig config) =>
+        Reach.Late(world, me, world.Characters.IdOf(slot), Flat(world.Characters.Next[slot].Position, from), config.TripOn ? config.Trip : double.PositiveInfinity);
 
     /// <summary>
     /// The nearest trader with money that the buyer's rules allow (within its distance limit and in its town).
@@ -1965,6 +2051,7 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
             var there = table.Next[slot].Position;
             if (config.MaxDistance > 0 && Flat(there, from) > config.MaxDistance) continue;
             if (town.Length > 0 && Merchants.TownOf(world, slot).Id != town) continue;
+            if (Late(world, me, slot, from, config)) continue;
 
             float distance = Flat(table.Next[slot].Position, from);
             bool merchant = table.Cold(slot) is { IsPlayer: true };
@@ -1983,17 +2070,6 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
     /// <summary>
     /// Whether an item is one the buyers handle: any loose item (clothing, armour, weapons and goods alike; not worn, not a bag) whose name has the setting's text.
     /// </summary>
-    /// <summary>
-    /// The mark the buyer puts on the units it takes out of a storage, so it puts away only those: not what the character wears, nor what it carried
-    /// itself.
-    /// </summary>
-    const string Taken = "1";
-
-    /// <summary>
-    /// Whether an item the buyer carries is one it took from its storage for <paramref name="text"/>.
-    /// </summary>
-    static bool FromStorage(ItemInstance item, string text) => item.TagOf(TradeJobsMod.BuyId) == Taken && Matches(item, text);
-
     static bool Matches(ItemInstance item, string text) =>
         text.Length > 0 && item.Contents is null
         && !InventoryCommands.IsEquipmentSection(item.Section)
@@ -2010,12 +2086,13 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
     /// </summary>
     string Pick(World world, int slot, string site)
     {
-        foreach (string entry in Wanted(world, slot, site))
+        var wanted = Wanted(world, slot, site, out _);
+        foreach (string entry in wanted)
         {
             if (ChooseTrader(world, slot, entry, out _) is not null) return entry;
         }
 
-        return Wanted(world, slot, site).FirstOrDefault() ?? "";
+        return wanted.FirstOrDefault() ?? "";
     }
 
     /// <summary>

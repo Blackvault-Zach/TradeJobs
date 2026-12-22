@@ -316,6 +316,20 @@ public static class StatsPanel
     static readonly Dictionary<(string, float, bool, float), float> s_widths = [];
 
     /// <summary>
+    /// <paramref name="text"/>, ended with an ellipsis where it would pass <paramref name="width"/> pixels: measured, so it holds at any screen, HUD
+    /// and text size.
+    /// </summary>
+    static string Cut(IMeitouCanvas ui, string text, float width, float size)
+    {
+        float full = Measure(ui, text, size);
+        if (full <= width) return text;
+
+        int keep = Math.Clamp((int)(text.Length * width / full), 1, text.Length - 1);
+        while (keep > 1 && Measure(ui, text[..keep] + "\u2026", size) > width) keep--;
+        return text[..keep].TrimEnd() + "\u2026";
+    }
+
+    /// <summary>
     /// The log in the space right of the stats: why this character stopped or waited, newest first, in amber or red; the whole reason on hover.
     /// </summary>
     static void NativeLog(IMeitouCanvas ui, UiRect r, float s, float pad, float top, string who)
@@ -332,7 +346,6 @@ public static class StatsPanel
         if (entries.Length == 0)
             ui.Text("nothing stopped or waiting", box.X + 8 * s, box.Y + 20 * s, 11f, new Vector4(0.6f, 0.58f, 0.52f, 1f));
 
-        int fit = Math.Max(8, (int)((box.Width - 26 * s) / (5.4f * s)));
         for (int i = 0; i < entries.Length; i++)
         {
             float y = box.Y + 20 * s + i * line - offset;
@@ -340,10 +353,21 @@ public static class StatsPanel
 
             var e = entries[i];
             var row = new UiRect(box.X + 2 * s, y, box.Width - 4 * s, line);
-            var ink = e.Tag == "STOPPED" ? new Vector4(1f, 0.38f, 0.33f, 1f) : new Vector4(1f, 0.72f, 0.25f, 1f);
+            var tone = e.Tag == "STOPPED" ? new Vector4(1f, 0.38f, 0.33f, 1f) : new Vector4(1f, 0.72f, 0.25f, 1f);
+            var local = e.At.ToLocalTime();
+            string at = local.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture);
+            if (e.Active)
+            {
+                // what holds the character up right now: a lit row with a bar at its left edge
+                Skin.Fill(ui, row, tone with { W = 0.2f });
+                Skin.Fill(ui, new UiRect(row.X, row.Y, 3 * s, row.Height), tone);
+            }
+
+            float clock = Measure(ui, "00:00", 11f) + 6 * s;
             string text = e.Reason;
-            ui.Text(text.Length > fit ? text[..(fit - 1)] + "\u2026" : text, row.X + 6 * s, row.Y + 1 * s, 11f, ink);
-            ui.Tooltip(row, e.Full);
+            ui.Text(at, row.X + 6 * s, row.Y + 1 * s, 11f, new Vector4(0.6f, 0.58f, 0.52f, 1f));
+            ui.Text(Cut(ui, text, row.Width - 6 * s - clock - 18 * s, 11f), row.X + 6 * s + clock, row.Y + 1 * s, 11f, e.Active ? tone : tone with { W = 0.55f });
+            ui.Tooltip(row, $"{local:HH:mm:ss}{(e.Active ? " (now)" : "")}  {e.Full}");
             if (i < entries.Length - 1) ui.Rule(row.X + 4 * s, y + line - 1 * s, row.Width - 8 * s, soft: true);
         }
 

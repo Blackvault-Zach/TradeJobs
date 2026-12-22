@@ -535,16 +535,21 @@ public sealed class BuyerUi(ModContext context) : IUiExtension
     IEnumerable<UiBuildingAction> BuildingLines(UiBuildingContext panel)
     {
         if (!panel.Building.Owned || panel.Building.SiteId is not { } site || panel.Building.Record is not { } record
-            || !TradeJobsMod.Storages.Contains(record)) return [];
-
-        _lastSite = site;
-        _lastSiteAt = Environment.TickCount64;
-        // SELECT STORAGE: the first storage clicked (not the one that was already selected) is the entry's
-        if (_pickStore && site != _pickIgnore && (uint)_entryAt < (uint)_list.Count)
+            || !TradeJobsMod.Storages.Contains(record))
         {
-            SetStore(site);
-            _pickStore = false;
+            // the selection moved to something that is no storage of the player's: say so, and any storage counts from now on
+            if (_pickStore)
+            {
+                _pickIgnore.Clear();
+                _pickWrong = true;
+            }
+
+            return [];
         }
+
+        s_seen[site] = Environment.TickCount64;
+        // SELECT STORAGE: the first storage clicked (not one that was already shown) is the entry's
+        if (_pickStore && !_pickIgnore.Contains(site)) Picked(site);
 
         var lines = new List<UiBuildingAction>();
         int open = _entryAt;
@@ -637,16 +642,139 @@ public sealed class BuyerUi(ModContext context) : IUiExtension
     /// </summary>
     bool _pickStore;
 
-    string _pickIgnore = "", _lastSite = "";
+    readonly HashSet<string> _pickIgnore = [];
 
-    long _lastSiteAt;
+    /// <summary>
+    /// Whether the last building clicked while picking was no storage the goods can go to.
+    /// </summary>
+    bool _pickWrong;
+
+    /// <summary>
+    /// The player's storages the building panel or a storage window showed, each with when it last did (the seller's storage window code adds to it).
+    /// </summary>
+    static readonly Dictionary<string, long> s_seen = [], s_windows = [];
+
+    /// <summary>
+    /// The left button while picking: held, where it went down, and when the last click in the world was.
+    /// </summary>
+    bool _held;
+    Vector2 _heldAt;
+    long _clickAt;
+
+    /// <summary>
+    /// Notes that a storage window shows <paramref name="site"/>: with the building panel hidden or replaced, it is the only sign of a click.
+    /// </summary>
+    internal static void StorageWindow(string site) => s_windows[site] = Environment.TickCount64;
+
+    /// <summary>
+    /// Takes <paramref name="site"/> as the open entry's storage and brings the window back.
+    /// </summary>
+    void Picked(string site)
+    {
+        if ((uint)_entryAt < (uint)_list.Count)
+        {
+            SetStore(site);
+            context.Log($"ui: storage {site} picked for {SellEntry.Parse(_list[_entryAt]).Label}");
+        }
+
+        _pickStore = false;
+    }
+
+    /// <summary>
+    /// Once a frame, and only while a storage is being picked: a click on the storage that was selected all along changes no selection, so it is
+    /// told by where the pointer is; and a storage whose window opens after a click is picked also when no building panel shows.
+    /// </summary>
+    internal void PickFrame(ModFrame frame)
+    {
+        if (!_pickStore) return;
+
+        long now = Environment.TickCount64;
+        bool held = frame.Held(Meitou.Game.Host.Input.MouseButton.Left);
+        if (held && !_held) _heldAt = frame.Pointer;
+        bool click = !held && _held && Vector2.Distance(frame.Pointer, _heldAt) < 8;
+        _held = held;
+        if (click && _pickReady)
+        {
+            _clickAt = now;
+            foreach (string site in _pickIgnore)
+            {
+                if (frame.Snapshot.Buildings.FirstOrDefault(b => b.Id == site) is { } storage && Under(frame, storage.Position)) _again = site;
+            }
+        }
+
+        // the click was on the storage already selected, unless the panel has moved on to another by now (one standing beside it)
+        if (_again.Length > 0 && now - _clickAt > 200)
+        {
+            string site = _again;
+            _again = "";
+            if (Shown(site, 100))
+            {
+                Picked(site);
+                return;
+            }
+        }
+
+        // one that is not shown any more was deselected: a click on it counts as on any other
+        if (now - _pickAt > 700) _pickIgnore.RemoveWhere(s => !Shown(s, 400));
+
+        // the press on the button that began this is over
+        if (!held) _pickReady = true;
+        if (now - _clickAt > 1500) return;
+
+        foreach (var (site, at) in s_windows)
+        {
+            if (at < _clickAt || _pickIgnore.Contains(site)) continue;
+
+            Picked(site);
+            return;
+        }
+    }
+
+    bool _pickReady;
+    string _again = "";
+    long _pickAt;
+
+    /// <summary>
+    /// Whether the building panel or a storage window showed <paramref name="site"/> within the last <paramref name="within"/> milliseconds.
+    /// </summary>
+    static bool Shown(string site, int within) =>
+        Environment.TickCount64 - Math.Max(s_seen.GetValueOrDefault(site), s_windows.GetValueOrDefault(site)) <= within;
+
+    /// <summary>
+    /// Whether the pointer is on a storage standing at <paramref name="at"/>: its sight line passes the building's middle closely enough.
+    /// </summary>
+    static bool Under(ModFrame frame, Vector3 at)
+    {
+        if (frame.Ray(frame.Pointer) is not { } ray) return false;
+
+        for (int up = 0; up <= 24; up += 8)
+        {
+            var to = at + new Vector3(0, up, 0) - ray.Origin;
+            float along = Vector3.Dot(to, ray.Direction);
+            if (along > 0 && (to - ray.Direction * along).Length() < 18) return true;
+        }
+
+        return false;
+    }
 
     /// <summary>
     /// SELECT PER-ITEM STORAGE: hides the window until a storage is clicked in the world (or cancelled).
     /// </summary>
     void StartPickingStore()
     {
-        _pickIgnore = Environment.TickCount64 - _lastSiteAt < 600 ? _lastSite : "";
+        long now = Environment.TickCount64;
+        _pickIgnore.Clear();
+        foreach (var (site, at) in s_seen.Concat(s_windows))
+        {
+            if (now - at < 600) _pickIgnore.Add(site);
+        }
+
+        s_seen.Clear();
+        s_windows.Clear();
+        _pickWrong = _pickReady = _held = false;
+        _clickAt = 0;
+        _again = "";
+        _pickAt = now;
         _pickStore = true;
     }
 
@@ -1071,11 +1199,16 @@ public sealed class BuyerUi(ModContext context) : IUiExtension
     /// </summary>
     UiNode WarnPanel()
     {
-        const float lineHeight = 30, buttonHeight = 36, top0 = 78;
+        const float buttonHeight = 36, top0 = 78, room = Width - Margin * 2 - 40;
+        // every sentence goes on as many lines as it needs, so none leaves the window at any screen or text size
+        float lineHeight = MathF.Max(26, Fit.LineHeight(1.15f) + 2);
         var lines = _warn ?? [];
+        var wrapped = lines.Select(l => Fit.Wrap(l, room, 1.15f)).ToList();
         // the no-trader notice is not a risk the Warnings setting covers, so it has no "Don't show this again"
         bool noTraderOnly = lines.Count > 0 && lines.All(l => l.StartsWith("? ", StringComparison.Ordinal));
-        float height = top0 + lineHeight * (lines.Count + 2) + 16 + (noTraderOnly ? 0 : 36) + buttonHeight + Margin;
+        var head = Fit.Wrap(noTraderOnly ? "THIS JOB WILL NOT TRADE ANYTHING." : "YOUR CHARACTER COULD RUN OFF AND BE KILLED.", room, 1.1f);
+        float listTop = top0 + lineHeight * head.Count + 8, tickTop = listTop + wrapped.Sum(w => w.Count * lineHeight + 8) + 12;
+        float height = tickTop + (noTraderOnly ? 0 : 36) + buttonHeight + Margin;
         var panel = Shell("buyer-panel", Fit.P(Width, height, Left: new UiLength(-Width / 2, 0.5f), Top: new UiLength(-height / 2, 0.5f)));
         // a red band behind the title and a red edge round the window: this is a danger, not a hint
         panel.Children.Add(new UiNode("buyer-warn-band", UiNodeKind.Panel) { Placement = Fit.P(new UiLength(-2, 1), 45, Left: 1, Top: 1), Style = _dangerBand, Pickable = false });
@@ -1086,21 +1219,25 @@ public sealed class BuyerUi(ModContext context) : IUiExtension
         AddTitle(panel, noTraderOnly ? "WARNING: NO TRADER" : "DANGER: RISKY SETTINGS");
         panel.Children.Add(new UiNode("buyer-warn-head", UiNodeKind.Label)
         {
-            Placement = Fit.P(Width - Margin * 2, lineHeight, Left: Margin, Top: top0),
+            Placement = Fit.P(Width - Margin * 2, lineHeight * head.Count, Left: Margin, Top: top0),
             Style = _danger,
-            Text = noTraderOnly ? "THIS JOB WILL NOT TRADE ANYTHING." : "YOUR CHARACTER COULD RUN OFF AND BE KILLED.",
+            Text = string.Join("\n", head),
         });
-        for (int i = 0; i < lines.Count; i++)
+        float lineTop = listTop;
+        for (int i = 0; i < wrapped.Count; i++)
+        {
+            float tall = wrapped[i].Count * lineHeight;
             panel.Children.Add(new UiNode("buyer-warn-" + i, UiNodeKind.Label)
             {
-                Placement = Fit.P(Width - Margin * 2 - 16, lineHeight, Left: Margin + 16, Top: top0 + lineHeight * (i + 1) + 4),
+                Placement = Fit.P(Width - Margin * 2 - 16, tall + 4, Left: Margin + 16, Top: lineTop),
                 Style = _field,
                 TextColour = new Vector4(0.95f, 0.45f, 0.35f, 1),
-                Text = "  " + lines[i],
+                Text = string.Join("\n", wrapped[i].Select(l => "  " + l)),
                 Pickable = false,
             });
+            lineTop += tall + 8;
+        }
 
-        float tickTop = top0 + lineHeight * (lines.Count + 2) + 16;
         if (!noTraderOnly)
         {
             panel.Children.Add(Rim("buyer-warn-rim", 28, 28, Margin, tickTop, _input));
@@ -1486,7 +1623,12 @@ public sealed class BuyerUi(ModContext context) : IUiExtension
             [buyer ? "Cats spent" : "Cats made", stats.Cats.ToString("N0", number)],
             [buyer ? "Items bought" : "Items sold", stats.Items.ToString("N0", number)],
         ];
-        const float width = 460, rowHeight = 24, goalHeight = 46, labelWidth = 170, head = 38, pad = 10;
+        const float width = 460, rowHeight = 24, labelWidth = 170, head = 38, pad = 10;
+        // the goal or the reason it stopped goes on as many lines as it needs (four at most, the whole text on hover), inside the panel
+        var goalLines = Fit.Wrap(rows[0][1], width - pad * 2 - labelWidth - 14, 1.15f);
+        bool goalCut = goalLines.Count > 4;
+        if (goalCut) goalLines = [.. goalLines.Take(3), goalLines[3].TrimEnd('.', ',', ' ') + "..."];
+        float goalHeight = MathF.Max(46, goalLines.Count * Fit.LineHeight(1.15f) + 6);
         if (StatsPanel.s_statsFolded && !StatsPanel.s_statsAsk)
         {
             // folded: just a small button that opens it again
@@ -1545,8 +1687,9 @@ public sealed class BuyerUi(ModContext context) : IUiExtension
                 Placement = Fit.P(width - pad * 2 - labelWidth - 6, h, Left: pad + labelWidth + 6, Top: y),
                 Style = _hint,
                 TextColour = i == 0 && StatsPanel.Halt(rows[i][1]) is { } halted ? halted.Colour : new Vector4(0.851f, 0.808f, 0.722f, 1f),
-                Text = rows[i][1],
-                Pickable = false,
+                Text = i == 0 ? string.Join("\n", goalLines) : rows[i][1],
+                Tooltip = i == 0 && goalCut ? rows[0][1] : "",
+                Pickable = i == 0 && goalCut,
             });
             if (i == 0 && StatsPanel.Halt(rows[0][1]) is { } stopped)
             {
@@ -1608,14 +1751,16 @@ public sealed class BuyerUi(ModContext context) : IUiExtension
         var root = new UiNode("buyer") { Pickable = false, Layer = UiOverlayLayer.Popup, Animated = (_dragFrom >= 0 && _dragMoved) || Environment.TickCount64 - _flashAt < FlashMs + 60 };
         if (_pickStore)
         {
-            var bar = Shell("buyer-pick", Fit.P(560, 44, Left: new UiLength(-280, 0.5f), Top: 60));
+            string ask = _pickWrong ? "Not a storage of yours. Click an item storage." : "Click the storage this item goes to.";
+            float textWidth = MathF.Max(410, Fit.TextWidth(ask, 1.3f) + 12), barWidth = textWidth + 14 + 8 + 110 + 14;
+            var bar = Shell("buyer-pick", Fit.P(barWidth, 44, Left: new UiLength(-barWidth / 2, 0.5f), Top: 60));
             bar.Children.Add(new UiNode("buyer-pick-text", UiNodeKind.Label)
             {
-                Placement = Fit.P(430, 44, Left: 14, Top: 0),
+                Placement = Fit.P(textWidth, 44, Left: 14, Top: 0),
                 Style = _title,
-                Text = "Click the storage this item goes to.",
+                Text = ask,
             });
-            bar.Children.Add(Button("buyer-store-cancel", "CANCEL", _storeCancel, 436, 7, 110));
+            bar.Children.Add(Button("buyer-store-cancel", "CANCEL", _storeCancel, 14 + textWidth + 8, 7, 110));
             root.Children.Add(bar);
             return root;
         }
@@ -2002,7 +2147,7 @@ public sealed class BuyerUi(ModContext context) : IUiExtension
         int colon = text.IndexOf(": ", StringComparison.Ordinal);
         string head = colon >= 0 ? text[..(colon + 1)] : text, tail = colon >= 0 ? text[(colon + 2)..] : "";
         const float charWidth = 10, brandSpace = 180;
-        float headWidth = colon >= 0 ? head.Length * charWidth + 8 : Width - Margin * 2 - brandSpace;
+        float headWidth = colon >= 0 ? MathF.Max(head.Length * charWidth, Fit.TextWidth(System.Globalization.CultureInfo.InvariantCulture.TextInfo.ToTitleCase(head.ToLowerInvariant()), 1.3f)) + 8 : Width - Margin * 2 - brandSpace;
         panel.Children.Add(new UiNode("buyer-title", UiNodeKind.Label)
         {
             Placement = Fit.P(headWidth, 30, Left: Margin, Top: 12),

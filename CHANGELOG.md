@@ -2,6 +2,16 @@
 
 What changed in each version of TradeJobs, newest first.
 
+## 0.0.4 (2026-12-23)
+
+- Items the jobs buy or take out to sell stack normally again; ones that stopped stacking in packs and storages are repaired when a save loads
+- Buyers no longer put goods back into storage while a higher job in the list needs them for production
+- Buyers check that a storage takes an item before buying it, and say so when it does not
+- Fixed per-item storage selection getting stuck
+- Traders too far away to reach within the trip time limit are no longer used; the character does not set out
+- Trade log: local time on every line, and the reason that holds a character up right now is highlighted
+- Warnings and reasons stay inside their windows at every resolution
+
 ## 0.0.3 (2026-12-21)
 
 ### Fixed

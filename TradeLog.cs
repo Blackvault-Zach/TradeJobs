@@ -7,9 +7,10 @@
 static class TradeLog
 {
     /// <summary>
-    /// One line: when (tick count), who, the tag (STOPPED or WAITING), the reason, and the whole text for the tooltip.
+    /// One line: when (UTC, shown in the player's own time), who, the tag (STOPPED or WAITING), the reason, the whole text for the tooltip, and
+    /// whether it is what holds the character up right now.
     /// </summary>
-    public readonly record struct Entry(long At, string Who, string Tag, string Reason, string Full);
+    public readonly record struct Entry(DateTime At, string Who, string Tag, string Reason, string Full, bool Active = false);
 
     const int Cap = 20; // per character
 
@@ -20,6 +21,11 @@ static class TradeLog
     static readonly object s_lock = new();
     static readonly List<Entry> s_list = [];
     static readonly Dictionary<string, string> s_last = [];
+
+    /// <summary>
+    /// The whole text of each character's reason that still holds, by job and name.
+    /// </summary>
+    static readonly Dictionary<string, string> s_live = [];
     static int s_version;
     static readonly Dictionary<string, (int Version, Entry[] Lines)> s_byWho = [];
 
@@ -45,7 +51,8 @@ static class TradeLog
         {
             if (tag is null)
             {
-                s_last.Remove(key);
+                if (s_last.Remove(key)) s_version++;
+                s_live.Remove(key);
                 return;
             }
 
@@ -54,7 +61,8 @@ static class TradeLog
             s_last[key] = goal;
             int at = goal.IndexOf(": ", StringComparison.Ordinal);
             string reason = at >= 0 ? goal[(at + 2)..] : goal;
-            s_list.Insert(0, new(Environment.TickCount64, who, tag, reason, $"{job} {who} - {tag.ToLowerInvariant()}: {reason}"));
+            s_list.Insert(0, new(DateTime.UtcNow, who, tag, reason, $"{job} {who} - {tag.ToLowerInvariant()}: {reason}"));
+            s_live[key] = s_list[0].Full;
             Trim(who);
             s_version++;
             Sink?.Invoke($"trade log: {job} {who} - {tag.ToLowerInvariant()}: {reason}");
@@ -68,7 +76,7 @@ static class TradeLog
     {
         lock (s_lock)
         {
-            s_list.Insert(0, new(Environment.TickCount64, who, tag, reason, $"{job} {who} - {tag.ToLowerInvariant()}: {reason}"));
+            s_list.Insert(0, new(DateTime.UtcNow, who, tag, reason, $"{job} {who} - {tag.ToLowerInvariant()}: {reason}"));
             Trim(who);
             s_version++;
             Sink?.Invoke($"trade log: {job} {who} - {tag.ToLowerInvariant()}: {reason}");
@@ -111,7 +119,12 @@ static class TradeLog
     /// </summary>
     public static Entry[] Snapshot()
     {
-        lock (s_lock) return [.. s_list];
+        lock (s_lock)
+        {
+            // the newest line of each reason that still holds is the active one
+            var live = new HashSet<string>(s_live.Values, StringComparer.Ordinal);
+            return [.. s_list.Select(e => live.Remove(e.Full) ? e with { Active = true } : e)];
+        }
     }
 
     /// <summary>
