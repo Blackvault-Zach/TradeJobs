@@ -289,7 +289,12 @@ public sealed class BuySystem(Action<string> log) : ITickSystem, IPausedCommandH
     /// Open traders a buyer could buy nothing from although they showed the item: (buyer, trader) to his number of restocks and the buyer's money
     /// then. Not tried again until he restocks or the buyer has more money.
     /// </summary>
-    static readonly Dictionary<(CharacterId, CharacterId), (int Fills, long Money)> s_nothing = [];
+    static Dictionary<(CharacterId, CharacterId), (int Fills, long Money)> s_nothing = [];
+
+    /// <summary>
+    /// Drops what is remembered of traders (see <see cref="SalesSystem.Forget"/>).
+    /// </summary>
+    public static void Forget() => s_nothing = [];
 
     /// <summary>
     /// Trips in a row that reached a trader and bought nothing, per buyer (any purchase clears it).

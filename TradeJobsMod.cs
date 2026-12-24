@@ -92,12 +92,15 @@ public sealed class TradeJobsMod : IMod
         context.AddSystem("sales", _ =>
         {
             TradeLog.Sink = Timed;
+            SalesSystem.Forget();
+            Danger.Forget();
             var system = new SalesSystem(Timed);
             SalesSystem.Latest = system;
             return system;
         }, SystemAnchor.End);
         context.AddSystem("buys", _ =>
         {
+            BuySystem.Forget();
             var system = new BuySystem(Timed);
             BuySystem.Latest = system;
             return system;

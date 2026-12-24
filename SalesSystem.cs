@@ -278,14 +278,24 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
     /// <summary>
     /// Traders a seller gave up chasing (they keep walking away), not picked again by that seller for a while: (seller, trader) to the game hour.
     /// </summary>
-    static readonly Dictionary<(CharacterId, CharacterId), double> s_barred = [];
+    static Dictionary<(CharacterId, CharacterId), double> s_barred = [];
 
     /// <summary>
     /// Traders who could not pay a seller for what was left of its load because his money was less than its cheapest item: (seller, trader) to his
     /// money and the number of fills his shop had then. Not tried again until his money has grown or his shop has restocked (or the seller carries
-    /// something cheaper), however long that takes: nothing is checked on a timer.
+    /// something cheaper), however long that takes: nothing is checked on a timer. Full: a merchant of a mod whose stock had no room; until it has.
     /// </summary>
-    static readonly Dictionary<(CharacterId, CharacterId), (long Money, int Fills, bool Cash)> s_brokeAt = [];
+    static Dictionary<(CharacterId, CharacterId), (long Money, int Fills, bool Cash, bool Full)> s_brokeAt = [];
+
+    /// <summary>
+    /// Drops what is remembered of traders: a new or loaded world has another clock, and other characters under the same ids.
+    /// </summary>
+    public static void Forget()
+    {
+        s_barred = [];
+        s_brokeAt = [];
+        s_estimate = [];
+    }
 
     /// <summary>
     /// Trips in a row that came home still carrying goods and sold nothing, per seller (any sale clears it).
@@ -323,7 +333,16 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
         if (world.Characters.Cold(t) is not { } cold || world.Squads.Find(cold.SquadId) is not { } squad || TradeSystem.ShopOf(world, cold) is not { } shop) return;
 
         long cheapest = CheapestCarried(world, t, slot);
-        s_brokeAt[(who, trader)] = (squad.Money, shop.Fills, cheapest > 0 && squad.Money < cheapest);
+        s_brokeAt[(who, trader)] = (squad.Money, shop.Fills, cheapest > 0 && squad.Money < cheapest, cold.IsPlayer && !HasRoom(world, shop, slot));
+    }
+
+    /// <summary>
+    /// Whether a merchant's stock takes a unit of anything the seller carries from its storage (it carries nothing: yes).
+    /// </summary>
+    static bool HasRoom(World world, Shop shop, int me)
+    {
+        var load = Load.Fetched.Of(world, me);
+        return load.Count == 0 || load.Exists(l => shop.Stock.HasRoomIn("main", l.Item.WithQuantity(1)));
     }
 
     /// <summary>
@@ -336,7 +355,7 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
         var key = (world.Characters.IdOf(me), world.Characters.IdOf(slot));
         if (!s_brokeAt.TryGetValue(key, out var at)) return false;
 
-        if (shop.Fills != at.Fills || (at.Cash && (squad.Money > at.Money || need <= at.Money)))
+        if (shop.Fills != at.Fills || (at.Full && HasRoom(world, shop, me)) || (at.Cash && (squad.Money > at.Money || need <= at.Money)))
         {
             s_brokeAt.Remove(key);
             return false;
@@ -1478,6 +1497,7 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
         var market = trade.Market(world);
         long total = 0;
         int count = 0;
+        bool full = false;
         foreach (var (item, most) in Carries(world, slot, text).ToList())
         {
             int unit = market.UnitPrice(item, true, shop.Terms, cold.Faction);
@@ -1485,7 +1505,15 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
 
             int units = (int)Math.Min(most, squad.Money / unit);
             int sold = 0;
-            while (sold < units && carried.RemoveOne(item)) sold++;
+            // a merchant of a mod keeps what it buys, so it only buys what its stock has room for
+            var one = item.WithQuantity(1);
+            while (sold < units && (!theirs.IsPlayer || shop.Stock.HasRoomIn("main", one)) && carried.RemoveOne(item))
+            {
+                if (theirs.IsPlayer) shop.Stock.AddTo("main", one.WithQuantity(1));
+                sold++;
+            }
+
+            full |= theirs.IsPlayer && sold < units;
             Load.Fetched.Add(world, table.IdOf(slot), item, -sold);
 
             long price = (long)unit * sold;
@@ -1495,9 +1523,6 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
             count += sold;
             if (sold > 0 && theirs.IsPlayer)
             {
-                // a merchant of a mod keeps what it buys: the units go into its stock when they fit
-                var stocked = item.WithQuantity(sold);
-                if (shop.Stock.HasRoomIn("main", stocked)) shop.Stock.AddTo("main", stocked);
                 TradeJobsApi.Notify(world, trader, table.IdOf(slot), item.ShownName(), sold, price, false);
             }
         }
@@ -1505,7 +1530,7 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
         var who = table.IdOf(slot);
         log($"seller {who.Slot} sold {count} for {total}");
         if (count > 0) _totals[who] = (_totals.GetValueOrDefault(who).Cats + total, _totals.GetValueOrDefault(who).Items + count);
-        Chatter.Say(world, who, count > 0 ? $"Sold {count} for {total} cats." : "The trader can't afford it.");
+        Chatter.Say(world, who, count > 0 ? $"Sold {count} for {total} cats." : full ? "His stock is full." : "The trader can't afford it.");
         return count;
     }
 
@@ -1906,7 +1931,7 @@ public sealed class SalesSystem(Action<string> log) : ITickSystem, IPausedComman
     /// Per seller, set by <see cref="Missing"/>: whether its wait settings (a full load, a load worth so much, a number of items) make it sell a whole
     /// load, and what a trader needs for what it will fetch (the whole load's value, or its cheapest item's) while it carries nothing yet.
     /// </summary>
-    static readonly Dictionary<CharacterId, (bool Whole, long Guess)> s_estimate = [];
+    static Dictionary<CharacterId, (bool Whole, long Guess)> s_estimate = [];
 
     /// <summary>
     /// The gold a trader needs for the seller to go to him. With the seller's wait settings asking for a big load (full load, load value, item

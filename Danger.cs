@@ -22,14 +22,23 @@ static class Danger
     /// </summary>
     const double Keep = 0.2;
 
-    static readonly Dictionary<(int Me, int Trader), (double Until, string? Reason)> s_seen = [];
+    static Dictionary<(int Me, int Trader), (double Until, string? Reason)> s_seen = [];
 
     /// <summary>
     /// Whether the trader's place is unsafe for the character at <paramref name="meSlot"/> (always false with both settings off).
     /// </summary>
     public static bool Attacks(World world, int traderSlot, int meSlot) => Reason(world, traderSlot, meSlot) is not null;
 
-    static readonly Dictionary<int, (int Count, string Reason)> s_skipped = [];
+    static Dictionary<int, (int Count, string Reason)> s_skipped = [];
+
+    /// <summary>
+    /// Drops every answer (see <see cref="SalesSystem.Forget"/>).
+    /// </summary>
+    public static void Forget()
+    {
+        s_seen = [];
+        s_skipped = [];
+    }
 
     /// <summary>
     /// Starts counting the traders a search skips as unsafe for the character at <paramref name="me"/>.

@@ -2,6 +2,12 @@
 
 What changed in each version of TradeJobs, newest first.
 
+## 0.0.5 (2026-12-24)
+
+### Fixed
+- Selling to another mod's merchant whose stock is full: he paid, but the goods disappeared. He now only buys what he has room for, and is tried again once he has
+- After loading an older save, sellers and buyers could avoid traders because of what happened in the save played before
+
 ## 0.0.4 (2026-12-23)
 
 - Items the jobs buy or take out to sell stack normally again; ones that stopped stacking in packs and storages are repaired when a save loads
